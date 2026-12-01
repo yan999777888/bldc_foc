@@ -201,15 +201,15 @@ void SysTick_Handler(void)
 /* USER CODE BEGIN 1 */
 
 /**
-  * @brief  霍尔 A/B/C 三路边沿中断（EXTI 线 6/7/8 共用 EXTI9_5）
+  * @brief  霍尔 A/B/C 三路边沿中断（EXTI 线 5/6/7 共用 EXTI9_5）
   * @note   三路都必须调用一次 HAL_GPIO_EXTI_IRQHandler，
   *         否则同时跳变时有一条线的挂起位不会被清掉。
   */
 void EXTI9_5_IRQHandler(void)
 {
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_5);
   HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_6);
   HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_7);
-  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_8);
 }
 
 /* USER CODE END 1 */

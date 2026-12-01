@@ -1,8 +1,8 @@
 /**
   ******************************************************************************
   * @file    bsp_pinmap.h
-  * @brief   探索者 STM32F407 + POWER_DRV8353HR_V1 引脚分配表
-  * @note    每条都写了"使用前提"，接线前逐条确认，否则会和板上外设打架
+  * @brief   探索者 STM32F407 + POWER_DRV8353HR_V1 引脚分配
+  * @note    每个区块都写明"使用前提"和"为什么不选别的脚"，改接线前先读这一段。
   ******************************************************************************
   */
 
@@ -14,16 +14,28 @@
 /* ==========================================================================
  * 1. 功率板 P2 接口（3.3V 逻辑，6xPWM 模式）
  * --------------------------------------------------------------------------
- *  INHA / INLA  ->  PA8  / PB13   TIM1_CH1 / CH1N
- *  INHB / INLB  ->  PA9  / PB14   TIM1_CH2 / CH2N
- *  INHC / INLC  ->  PA10 / PB15   TIM1_CH3 / CH3N
+ *  INHA / INLA  ->  PE9  / PE8    TIM1_CH1 / CH1N
+ *  INHB / INLB  ->  PE11 / PE10   TIM1_CH2 / CH2N
+ *  INHC / INLC  ->  PE13 / PE12   TIM1_CH3 / CH3N
  *
- *  前提：
- *   - PA9 / PA10 与板载 CH340(USB转串口) 相连，必须拔掉 P6 跳线帽，
- *     否则 CH340 的 TX 会和 TIM1_CH3 输出对打，可能烧 IO。
- *   - PA8 与 HS0038 红外接收头共用，调试时不要用红外遥控器对着板子。
- *   - PB13/PB14/PB15 分别是 WM8978 SCLK / W25Q128 片选 / LCD 背光，
- *     不用音频、不用 SPI Flash、不插 TFTLCD 模块即可。
+ * 为什么是 PE 而不是 PA8/PA9/PA10 + PB13/14/15：
+ *   六路互补 PWM 由 TIM1 的复用功能决定，全片只有两组引脚可选：
+ *     方案A：PA8/PA9/PA10 + PB13/PB14/PB15
+ *     方案B：PE8~PE13（本工程采用）
+ *
+ *   方案A 的代价（全部是板上已有电路，不是"备用脚"）：
+ *     PA8  = DCMI_XCLK + HS0038 红外接收头输出，板上带 4.7k 上拉；
+ *            红外头是开集输出，一旦拉低就会和 MCU 的推挽输出对打，
+ *            板卡说明明确"不建议做普通 IO"，用它做 PWM 是硬伤。
+ *     PA9/PA10  = USART1，经 P6 跳线帽接 CH340 -- 用掉就得拔跳线，
+ *                 还得外接 USB-TTL 才能看串口。
+ *     PB13/PB14 = WM8978 BCLK / W25Q128 片选，PB15 = LCD 背光。
+ *
+ *   方案B 的代价只有一个：PE8~PE13 同时是 FSMC 数据线 D5~D10
+ *   （板载 IS62WV51216 SRAM 与 TFTLCD 共用）。本项目不用 SRAM、不插 LCD，
+ *   且 DRV_Init() 里已经把两个片选（PG10/PG12）和 NOE/NWE 拉高，
+ *   SRAM 处于未选中状态，数据线呈高阻，不会和 PWM 输出打架。
+ *   => 换取：不用拔任何跳线帽、串口走板载 USB、SPI Flash 和 SD 卡全部保住。
  * ========================================================================== */
 #define DRV_EN_PORT            GPIOG
 #define DRV_EN_PIN             GPIO_PIN_6      /* NRF_CE，不插无线模块即可 */
@@ -31,36 +43,47 @@
 #define DRV_FAULT_PIN          GPIO_PIN_7      /* NRF_CS，不插无线模块即可 */
 
 /* ==========================================================================
- * 2. 霍尔输入（EXTI 6/7/8，三路必须落在不同 EXTI 线号上）
+ * 2. 霍尔输入（EXTI 5/6/7，三条线号互不相同才能各自触发）
  * --------------------------------------------------------------------------
- *  前提：不插 OLED/CAMERA 模块（PB6=D5, PB7=VSYNC, PC8=D2），不插 SD 卡。
- *  霍尔输出若是开集，靠 MCU 内部上拉即可；若是推挽也没影响。
+ *  HA=PB6(EXTI6)  HB=PB7(EXTI7)  HC=PE5(EXTI5)
+ *  三个脚在板上都是"完全独立"，只并到 OLED/CAMERA 接口，不插该模块即无冲突。
+ *  三条线号都在 5~9，共用 EXTI9_5_IRQHandler，一个中断服务函数搞定。
+ *  （注意：EXTI 是按线号复用的，PC7 虽然独立但也是 EXTI7，不能和 PB7 同时用。）
  * ========================================================================== */
 #define HALL_A_PORT            GPIOB
 #define HALL_A_PIN             GPIO_PIN_6
 #define HALL_B_PORT            GPIOB
 #define HALL_B_PIN             GPIO_PIN_7
-#define HALL_C_PORT            GPIOC
-#define HALL_C_PIN             GPIO_PIN_8
+#define HALL_C_PORT            GPIOE
+#define HALL_C_PIN             GPIO_PIN_5
 
 #define HALL_GPIO_CLK_ENABLE()   do{ __HAL_RCC_GPIOB_CLK_ENABLE(); \
-                                     __HAL_RCC_GPIOC_CLK_ENABLE(); }while(0)
+                                     __HAL_RCC_GPIOE_CLK_ENABLE(); }while(0)
 
 /* ==========================================================================
- * 3. 模拟采样（全部用 ADC1，DMA 循环搬运）
+ * 3. 模拟量输入（全部 ADC1，DMA 循环扫描）
  * --------------------------------------------------------------------------
- *  rank  信号        引脚   ADC1 通道   前提
- *   1    IOUTA       PA5    IN5        拔掉 P12 跳线帽（否则接 TPAD）
- *   2    IOUTB       PA4    IN4        不插 CAMERA（DCMI_HREF）
- *   3    IOUTC       PB0    IN8        不插 TFTLCD（触摸 SCK）
- *   4    ADC_CBUS    PB1    IN9        不插 TFTLCD（触摸 PEN）
- *   5    ADC_VBUS    PC3    IN13       不用 WM8978（DACDAT 是 codec 输入）
- *   6    ADC_NTC     PC1    IN11       不用以太网（MDC 是 PHY 输入）
+ *  rank  信号       引脚   ADC1 通道   板上占用情况
+ *   1    IOUTA      PA4    IN4         OLED/CAMERA 接口 DAC 脚，不插即独立
+ *   2    IOUTB      PA6    IN6         OLED/CAMERA 接口 PCLK 脚，不插即独立
+ *   3    IOUTC      PB0    IN8         TFTLCD 触摸 SCK，不插 LCD 即独立
+ *   4    ADC_CBUS   PB1    IN9         TFTLCD 触摸 PEN，不插 LCD 即独立
+ *   5    ADC_VBUS   PC3    IN13        WM8978 DACDAT（codec 的输入方向）
+ *   6    ADC_NTC    PC1    IN11        LAN8720 MDC（PHY 的输入方向）
+ *
+ * 为什么第 5、6 路放在 PC3/PC1：
+ *   PA0~PA7/PB0/PB1 里真正"完全独立"的 ADC 脚只有 6 个，其中 PA0 是 WK_UP 按键、
+ *   PA5 要拔 P12 跳线帽（TPAD）。为了不按任何按键、不拔任何跳线，
+ *   剩下两路只能用 PC1/PC3 -- 这两根都是 MCU 单向输出给外设的脚
+ *   （MDC、DACDAT），外部芯片不会反驱，做 ADC 输入电气上安全；
+ *   代价是不能同时用板载音频播放和以太网 MDC 功能。
+ *   绝不能用的：PC2（WM8978 ADCDAT，codec 会驱动）、PC0（MPU6050 INT 会驱动）、
+ *   PC4/PC5（LAN8720 RXD，PHY 会驱动）。
  * ========================================================================== */
 #define ADC_IOUTA_PORT         GPIOA
-#define ADC_IOUTA_PIN          GPIO_PIN_5
+#define ADC_IOUTA_PIN          GPIO_PIN_4
 #define ADC_IOUTB_PORT         GPIOA
-#define ADC_IOUTB_PIN          GPIO_PIN_4
+#define ADC_IOUTB_PIN          GPIO_PIN_6
 #define ADC_IOUTC_PORT         GPIOB
 #define ADC_IOUTC_PIN          GPIO_PIN_0
 #define ADC_CBUS_PORT          GPIOB
@@ -70,14 +93,14 @@
 #define ADC_NTC_PORT           GPIOC
 #define ADC_NTC_PIN            GPIO_PIN_1
 
-#define ADC1_CH_IOUTA          ADC_CHANNEL_5
-#define ADC1_CH_IOUTB          ADC_CHANNEL_4
+#define ADC1_CH_IOUTA          ADC_CHANNEL_4
+#define ADC1_CH_IOUTB          ADC_CHANNEL_6
 #define ADC1_CH_IOUTC          ADC_CHANNEL_8
 #define ADC1_CH_CBUS           ADC_CHANNEL_9
 #define ADC1_CH_VBUS           ADC_CHANNEL_13
 #define ADC1_CH_NTC            ADC_CHANNEL_11
 
-/* 采样缓冲下标，与上面 rank 顺序一一对应 */
+/* 数组下标，必须和 rank 顺序一一对应 */
 #define ADC_IDX_IOUTA          0
 #define ADC_IDX_IOUTB          1
 #define ADC_IDX_IOUTC          2
@@ -87,16 +110,16 @@
 #define ADC_CH_NUM             6
 
 /* ==========================================================================
- * 4. 调试串口 USART3（P10 跳线打到 ATK-MODULE 侧，接 USB-TTL）
- *    PB10 = TX, PB11 = RX, 115200-8-N-1
+ * 4. 调试串口 USART1：PA9=TX / PA10=RX，板上 CH340 直连 USB_232 口
+ *    P6 跳线帽必须"插上"（默认状态），一根 USB 线同时供电和看串口。
  * ========================================================================== */
-#define DBG_UART               USART3
-#define DBG_UART_IRQn          USART3_IRQn
-#define DBG_UART_CLK_ENABLE()  __HAL_RCC_USART3_CLK_ENABLE()
+#define DBG_UART               USART1
+#define DBG_UART_IRQn          USART1_IRQn
+#define DBG_UART_CLK_ENABLE()  __HAL_RCC_USART1_CLK_ENABLE()
 
 /* ==========================================================================
- * 5. 板上按键与 LED（直接用探索者板载资源，方便脱机操作）
- *    KEY0=PE4  KEY1=PE3  KEY2=PE2  （按下为低）
+ * 5. 板上按键与 LED，直接用于起停和状态指示
+ *    KEY0=PE4  KEY1=PE3  KEY2=PE2  按下为低
  *    DS0 =PF9 红灯   DS1 =PF10 绿灯
  * ========================================================================== */
 #define KEY0_PORT              GPIOE

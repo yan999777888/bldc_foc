@@ -92,9 +92,38 @@ static uint32_t dead_time_from_ns(uint32_t ns)
 
 /* ---------------- 初始化 ---------------- */
 
+/* PE8~PE13 原本是 FSMC 数据线 D5~D10，板上同时挂着 IS62WV51216(SRAM) 和
+ * TFTLCD 接口。改作 TIM1 PWM 输出后，必须保证这两颗器件的片选为高、
+ * 且 NOE/NWE 不动作，否则它们可能驱动数据线，与 MCU 的推挽输出顶牛。
+ * 上电复位后这些脚是浮空的，所以这里主动把它们钉到"未选中"状态。
+ * （不插 LCD 时只剩板载 SRAM，片选 NE3 拉高即高阻。） */
+static void fsmc_bus_guard(void)
+{
+    GPIO_InitTypeDef gpio = {0};
+
+    __HAL_RCC_GPIOD_CLK_ENABLE();
+    __HAL_RCC_GPIOG_CLK_ENABLE();
+
+    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull  = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+
+    /* PD4 = FSMC_NOE, PD5 = FSMC_NWE，都拉高（不读不写） */
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_4 | GPIO_PIN_5, GPIO_PIN_SET);
+    gpio.Pin = GPIO_PIN_4 | GPIO_PIN_5;
+    HAL_GPIO_Init(GPIOD, &gpio);
+
+    /* PG10 = FSMC_NE3(SRAM 片选), PG12 = FSMC_NE4(LCD 片选)，都拉高（不选中） */
+    HAL_GPIO_WritePin(GPIOG, GPIO_PIN_10 | GPIO_PIN_12, GPIO_PIN_SET);
+    gpio.Pin = GPIO_PIN_10 | GPIO_PIN_12;
+    HAL_GPIO_Init(GPIOG, &gpio);
+}
+
 void DRV_Init(void)
 {
     GPIO_InitTypeDef gpio = {0};
+
+    fsmc_bus_guard();
 
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
@@ -279,17 +308,18 @@ void HAL_TIM_PWM_MspInit(TIM_HandleTypeDef *htim)
 
     GPIO_InitTypeDef gpio = {0};
     __HAL_RCC_TIM1_CLK_ENABLE();
+    __HAL_RCC_GPIOE_CLK_ENABLE();
 
     gpio.Mode      = GPIO_MODE_AF_PP;
     gpio.Pull      = GPIO_NOPULL;
     gpio.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
     gpio.Alternate = GPIO_AF1_TIM1;
 
-    /* CH1/CH2/CH3 = PA8/PA9/PA10 */
-    gpio.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10;
-    HAL_GPIO_Init(GPIOA, &gpio);
-
-    /* CH1N/CH2N/CH3N = PB13/PB14/PB15 */
-    gpio.Pin = GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
-    HAL_GPIO_Init(GPIOB, &gpio);
+    /* CH1/CH2/CH3    = PE9 / PE11 / PE13
+     * CH1N/CH2N/CH3N = PE8 / PE10 / PE12
+     * 六路都在 PE 口，且都是 TIM1 的 AF1，一次配完。
+     * 选 PE 而不是 PA8~PA10+PB13~15 的理由见 bsp_pinmap.h 第 1 节。 */
+    gpio.Pin = GPIO_PIN_8  | GPIO_PIN_9  | GPIO_PIN_10 |
+               GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13;
+    HAL_GPIO_Init(GPIOE, &gpio);
 }

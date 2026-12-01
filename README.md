@@ -10,7 +10,7 @@
 | 电机 | 24V / 20A BLDC，带 3 路霍尔（HA/HB/HC） |
 | 工具链 | Keil MDK5 + **AC5**（ARMCC V5.06u5）+ STM32F4xx DFP |
 
-> 编译状态：`0 error 0 warning`，Code 16012 B / RO 740 B / RW 116 B / ZI 1412 B。
+> 编译状态：`0 error 0 warning`，Code 16136 B / RO 740 B / RW 116 B / ZI 1412 B。
 
 ---
 
@@ -37,24 +37,28 @@ git clone https://github.com/yan999777888/bldc_foc.git
 
 1. 用 Keil 打开 `firmware_drv8353/MDK-ARM/DRV8353.uvprojx`，直接 Build（F7）。
 2. **接线前先读** [`firmware_drv8353/README.md`](firmware_drv8353/README.md) 第二节的 P2 引脚表。
-3. 有三个前提做不到就会烧 IO，务必确认：
-   - **拔掉 P6 跳线帽**（否则 PA9/PA10 上 TIM1_CH2/CH3 与板载 CH340 对打）
-   - **拔掉 P12 跳线帽**（否则 PA5 被 TPAD 占用）
-   - **不插** OLED / CAMERA / TFTLCD / SD 卡 / NRF24L01
-4. 调试串口走 **USART3（PB10/PB11，115200-8-N-1）**，P10 跳线打到 ATK-MODULE 侧。
+3. 上电前确认这几点：
+   - **P6 跳线帽保持插上**（USART1 走板载 CH340，一根 USB 线搞定供电+串口）
+   - **不插** TFTLCD（PE8~PE13 是 FSMC 数据线）、OLED/CAMERA、NRF24L01
+   - 不用板载音频播放和以太网 MDC（PC3/PC1 被借作母线电压和 NTC 采样）
+4. 调试串口走 **USART1（PA9/PA10，115200-8-N-1）**，插板载 USB_232 口即可。
 
 ## 引脚分配（摘要）
 
 | 功能 | 引脚 | 说明 |
 |---|---|---|
-| TIM1_CH1 / CH1N | PA8 / PB13 | A 相上下桥 |
-| TIM1_CH2 / CH2N | PA9 / PB14 | B 相上下桥 |
-| TIM1_CH3 / CH3N | PA10 / PB15 | C 相上下桥 |
+| TIM1_CH1 / CH1N | PE9 / PE8 | A 相上下桥 |
+| TIM1_CH2 / CH2N | PE11 / PE10 | B 相上下桥 |
+| TIM1_CH3 / CH3N | PE13 / PE12 | C 相上下桥 |
 | DRV_EN | PG6 | 板上下拉，默认关断 |
 | FAULT | PG7 | 低有效，板载 4.7k 上拉 |
-| HALL HA/HB/HC | PB6 / PB7 / **PC8** | EXTI6/7/8（不能都用 PBx，EXTI 按线号冲突） |
-| IOUTA/IOUTB/IOUTC | PA5 / PA4 / PB0 | ADC1 三相电流 |
+| HALL HA/HB/HC | PB6 / PB7 / **PE5** | EXTI6/7/5（EXTI 按线号复用，三路必须不同线号） |
+| IOUTA/IOUTB/IOUTC | PA4 / PA6 / PB0 | ADC1 三相电流 |
 | VBUS / CBUS / NTC | PC3 / PB1 / PC1 | 母线电压 / 母线电流 / 温度 |
+
+> 六路互补 PWM 的脚不是随便挑的：TIM1 全片只有 `PA8~PA10+PB13~15` 和 `PE8~PE13` 两组可选。
+> 前一组里 PA8 挂着 HS0038 红外头（开集输出+4.7k 上拉，做 PWM 会顶牛）、PA9/PA10 是 CH340 串口、
+> PB13/14 是音频和 SPI Flash 片选，所以选后一组，只牺牲不用的 FSMC（LCD/SRAM）。
 
 ## 工程要点
 
@@ -73,6 +77,7 @@ git clone https://github.com/yan999777888/bldc_foc.git
   | 101 | A+ B− |
 
 - **ADC**：6 路 DMA 循环 + 上电零点标定；量程见 `bsp_adc.h` 注释。
+- **总线隔离**：`DRV_Init()` 里 `fsmc_bus_guard()` 把 FSMC 的 NE3/NE4/NOE/NWE 钉高，保证借作 PWM 的 PE8~PE13 不被板载 SRAM 反驱。
 - **保护**：过流 / 过压 / 欠压 / 过温 / FAULT 五重软保护，1ms 轮询。
 
 ## 已知限制
@@ -82,6 +87,7 @@ git clone https://github.com/yan999777888/bldc_foc.git
 3. ADC 采样率约 7kHz（480 周期采样，照顾 124k 分压的高阻源）；做电流环需缩短采样时间。
 4. `printf` 阻塞发送，115200 下一行约 10ms，只能 1Hz，严禁进控制环。
 5. 保护是"软"的，短路级故障仍依赖功率板自身的 VDS 保护（阈值约 300A 起，只防短路）。
+6. PE8~PE13 借自 FSMC 数据线，**不能同时插 TFTLCD、也不能用板载 IS62WV51216 SRAM**；代码已把片选和 NOE/NWE 钉高。
 
 ## 路线图
 

@@ -367,8 +367,13 @@ static void motor_start(mode_e m)
      * 一旦使能驱动器，中点跳到 1.65V，三相就会凭空读出 +165A。
      * 所以必须在"已使能 + 占空比 0 + 电机静止"这个真实的零电流状态下重标一次。 */
     ADC_CalibrateOffset(32);
+
+    /* 等一等再取打印值：放大器刚从 sleep 醒来时输出还在往 1.65V 中点爬，
+     * 立刻取会打到建立过程中的瞬时值（实测能显示 ±3A），看着像标定失败，
+     * 其实运行起来是 0。 */
+    HAL_Delay(100);
     ADC_GetSample(&s_smp);
-    printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA\r\n",
+    printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA (应接近 0)\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
 
     if (m == MODE_OPENLOOP) {

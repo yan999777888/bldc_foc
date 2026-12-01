@@ -226,6 +226,28 @@ class MotorGUI(tk.Tk):
         ttk.Button(box, text="设置", width=6,
                    command=lambda: self.send(f"F{self._int(self.ent_rate)}")).grid(row=1, column=2, padx=2)
 
+        # 整定 / 诊断
+        box = ttk.LabelFrame(left, text="电流环整定 / 诊断", padding=6)
+        box.pack(fill="x", pady=(8, 0))
+
+        ttk.Label(box, text="Kp×1000").grid(row=0, column=0, sticky="w")
+        self.ent_kp = ttk.Entry(box, width=6)
+        self.ent_kp.insert(0, "40")
+        self.ent_kp.grid(row=0, column=1, padx=3, pady=2)
+        ttk.Button(box, text="下发", width=4,
+                   command=lambda: self.send(f"A{self._int(self.ent_kp)}")).grid(row=0, column=2)
+
+        ttk.Label(box, text="Ki×1e6").grid(row=1, column=0, sticky="w")
+        self.ent_ki = ttk.Entry(box, width=6)
+        self.ent_ki.insert(0, "600")
+        self.ent_ki.grid(row=1, column=1, padx=3, pady=2)
+        ttk.Button(box, text="下发", width=4,
+                   command=lambda: self.send(f"B{self._int(self.ent_ki)}")).grid(row=1, column=2)
+
+        ttk.Button(box, text="打印诊断", width=10,
+                   command=lambda: self.send("D")).grid(row=2, column=0, columnspan=2,
+                                                        padx=3, pady=(4, 2), sticky="w")
+
         # 右侧
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(8, 0))
@@ -236,6 +258,7 @@ class MotorGUI(tk.Tk):
         self.vars = {}
         fields = [("模式", "mode"), ("位置", "pos"), ("转速 rpm", "rpm"),
                   ("IA A", "ia"), ("IB A", "ib"), ("IC A", "ic"),
+                  ("相电流峰值 A", "ipeak"),
                   ("母线 A", "ibus"), ("母线 V", "vbus"), ("温度 ℃", "temp"),
                   ("占空比", "duty"), ("故障", "flags")]
         for i, (label, key) in enumerate(fields):
@@ -365,6 +388,7 @@ class MotorGUI(tk.Tk):
         self.vars["ia"].set(f"{ia:+.2f}")
         self.vars["ib"].set(f"{ib:+.2f}")
         self.vars["ic"].set(f"{ic:+.2f}")
+        self.vars["ipeak"].set(f"{max(abs(ia), abs(ib), abs(ic)):.2f}")
         self.vars["ibus"].set(f"{ibus:.2f}")
         self.vars["vbus"].set(f"{vbus:.2f}")
         self.vars["temp"].set(f"{temp:.1f}")

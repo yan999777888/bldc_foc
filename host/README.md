@@ -24,8 +24,8 @@ python motor_gui.py           # Windows
 | 区域 | 内容 |
 |---|---|
 | 顶部 | 串口选择、波特率、连接、CSV 记录 |
-| 左侧 | 模式切换、速度/位置/力矩指令、清零、停机、遥测频率 |
-| 右上 | 实时状态：模式、位置、转速、三相电流、母线电压/电流、温度、占空比、故障 |
+| 左侧 | 模式切换、速度/位置/力矩指令、清零、停机、遥测频率、电流环整定（Kp/Ki）、诊断 |
+| 右上 | 实时状态：模式、位置、转速、三相瞬时电流、相电流峰值、母线电压/电流、温度、占空比、故障 |
 | 右中 | 最近 60 秒的转速（蓝）与电流（橙）曲线，自动缩放 |
 | 右下 | 命令与事件日志 |
 
@@ -60,7 +60,13 @@ python3 motor_cli.py COM5 --script "Z,V300" --seconds 10
 | `S` | 停机 | |
 | `Z` | 位置清零 | |
 | `F<hz>` | 遥测频率 1~50 | `F20` |
+| `A<kp×1000>` | 电流环 Kp 在线整定 | `A40` = 0.04 |
+| `B<ki×1e6>` | 电流环 Ki 在线整定 | `B600` = 0.0006 |
+| `D` | 打印一次瞬时采样（诊断采样链路） | |
 | `?` | 立即回一帧 | |
+
+> `ia/ib/ic` 是**瞬时值**，不是低通平均值。六步换相下每相电流一个电周期平均为 0，
+> 用低通会把它抹成接近 0，所以固件上报的是 PWM 周期末采到的瞬时电流。
 
 **上行**
 
@@ -74,7 +80,32 @@ $E,<code>,<msg>
 
 **跨平台注意**：串口名 Windows 是 `COM5`，Ubuntu 是 `/dev/ttyUSB0`（需要 `sudo usermod -aG dialout $USER` 后重新登录才有权限）。
 
-## 5. 单位换算
+## 5. 给导航层用的库（motor_api.py）
+
+不需要图形界面，也不依赖 tkinter，直接 import：
+
+```python
+from motor_api import MotorController
+
+with MotorController("/dev/ttyUSB0") as m:     # Windows 用 "COM5"
+    m.set_rate(50)                # 遥测 50Hz
+    m.zero()                      # 位置清零
+    m.set_speed(300)              # 速度模式 300rpm
+    for st in m.stream(seconds=5):
+        print(st.rpm, st.pos, st.revs, st.ipeak, st.fault_text)
+    m.move_revs(2)                # 相对转 2 圈
+    m.set_torque(3.0)             # 力矩模式 3A
+```
+
+可用方法：`set_mode / set_speed / set_position / move_revs / set_torque /
+stop / zero / set_rate / query / set_current_gains / diag / read_state / stream`。
+
+`MotorState` 字段：`ms, mode, pos, rpm, ia, ib, ic, ibus, vbus, temp, duty, flags`，
+派生属性：`mode_name, revs, ipeak, fault_text`。
+
+多电机就是多个实例，各占一个串口。
+
+## 6. 单位换算
 
 ```
 1 count = 1 个霍尔边沿 = 1/24 圈（电机轴，4 极对）

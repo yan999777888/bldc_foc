@@ -14,6 +14,7 @@
 
 static volatile hall_info_t s_hall;
 static volatile uint32_t    s_last_change_ms;
+static volatile uint32_t    s_last_edge_us;     /* 上一次被接受的边沿时刻，用于消隐 */
 static uint8_t              s_inited;
 
 /* 霍尔 3bit -> 换相步（与 bsp_drv8353.c 的 HALL2STEP 必须一致） */
@@ -74,12 +75,34 @@ uint8_t Hall_ReadRaw(void)
 /* 统一的状态更新：中断和轮询都走这里。
  * 先比较引脚电平，没变化就直接返回 -- 这样中断和 1ms 轮询同时调用也不会重复计数，
  * 而且 EXTI 万一没配好，轮询还能兜底换相。 */
-static void hall_process(uint32_t now)
+/* 抗干扰参数：
+ * 实测 PWM 开到 20kHz 时，霍尔线上耦合出来的毛刺让边沿计数器每秒涨 2 万次
+ * （rpm 显示 3 万转），说明干扰频率 = PWM 频率。
+ *   HALL_CONFIRM_US：电平变化后 40us 再读一次，不一致就丢（挡单次尖峰）
+ *   HALL_BLANK_US  ：两次有效边沿最小间隔。3000rpm、7 极对时边沿间隔约 476us，
+ *                    取 120us 仍有 4 倍余量，不会误伤真实换相
+ * 注意：连续 20kHz 干扰靠软件挡不干净，必须在硬件上加 RC（见 README）。 */
+#define HALL_CONFIRM_US   40u
+#define HALL_BLANK_US     120u
+
+static void hall_process(uint32_t now, uint8_t confirm)
 {
     uint8_t raw = Hall_ReadRaw();
 
     if (raw == s_hall.raw && s_hall.valid) {
         return;                     /* 电平没变，不是新边沿 */
+    }
+
+    if (confirm) {
+        /* 只在 1ms 轮询里做确认，避免中断里阻塞 40us */
+        TIME_DelayUs(HALL_CONFIRM_US);
+        if (Hall_ReadRaw() != raw) {
+            return;                 /* 读回来又变了，是毛刺 */
+        }
+    }
+
+    if ((uint32_t)(now - s_last_edge_us) < HALL_BLANK_US) {
+        return;                     /* 太密，判为干扰 */
     }
 
     int8_t st = HALL2STEP[raw & 0x07u];
@@ -119,12 +142,13 @@ static void hall_process(uint32_t now)
         s_hall.period_us = (s_hall.period_us * 3u + dt) / 4u;
     }
 
-    s_hall.last_us = now;
-    s_hall.raw     = raw;
-    s_hall.step    = st;
+    s_hall.last_us    = now;
+    s_last_edge_us    = now;
+    s_hall.raw        = raw;
+    s_hall.step       = st;
     s_hall.edges++;
-    s_hall.valid   = 1;
-    s_last_change_ms = HAL_GetTick();
+    s_hall.valid      = 1;
+    s_last_change_ms  = HAL_GetTick();
 
     Hall_OnEdge(raw);
 }
@@ -134,7 +158,7 @@ void Hall_PollUpdate(void)
     if (!s_inited) {
         return;
     }
-    hall_process(TIME_Micros());
+    hall_process(TIME_Micros(), 1u);    /* 轮询带确认 */
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
@@ -145,7 +169,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     if (!s_inited) {
         return;
     }
-    hall_process(TIME_Micros());
+    hall_process(TIME_Micros(), 0u);    /* 中断里不做确认，保持快 */
 }
 
 /* ---------------- 查询 ---------------- */
@@ -160,14 +184,16 @@ void Hall_GetCopy(hall_info_t *out)
 float Hall_GetElecFreqHz(void)
 {
     uint32_t p = s_hall.period_us;
-    if (p == 0u) return 0.0f;
+    /* 周期短到 150us 以下（>1.1 万转）一定是干扰，不当真 */
+    if (p < 150u) return 0.0f;
     return 1000000.0f / (6.0f * (float)p);
 }
 
 float Hall_GetSpeedRpm(uint8_t pole_pairs)
 {
     uint32_t p = s_hall.period_us;
-    if (p == 0u || pole_pairs == 0u) return 0.0f;
+    /* 周期短到 150us 以下（>1.1 万转）一定是干扰，直接报 0，别显示三万转 */
+    if (pole_pairs == 0u || p < 150u) return 0.0f;
     return 60000000.0f / ((float)p * 6.0f * (float)pole_pairs);
 }
 

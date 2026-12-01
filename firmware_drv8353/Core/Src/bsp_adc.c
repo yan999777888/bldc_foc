@@ -40,6 +40,10 @@ static float s_vdda = 3.3f;
 #define GAIN_PHASE      5.0f
 #define GAIN_BUS        20.0f
 #define VBUS_DIV_RATIO  ((124.0f + 4.7f) / 4.7f)    /* ≈27.383 */
+/* 母线电压一点定标系数：默认 1.0。
+ * 定标方法：接一个万用表量过的稳定母线（例如 12.4V），读串口打印的 VBUS，
+ * 令 VBUS_CAL = 万用表值 / 打印值，再重编译。 */
+#define VBUS_CAL        1.0f
 #define NTC_R25_OHM     10000.0f
 #define NTC_B           3950.0f
 
@@ -161,7 +165,7 @@ void ADC_GetSample(drv_sample_t *out)
     if (vbus_i < 0.0f) vbus_i = 0.0f;          /* 单向采样，负值只可能是噪声 */
     out->ibus = vbus_i / (R_SHUNT_OHM * GAIN_BUS);
 
-    out->vbus = raw_to_v(out->raw[ADC_IDX_VBUS]) * VBUS_DIV_RATIO;
+    out->vbus = raw_to_v(out->raw[ADC_IDX_VBUS]) * VBUS_DIV_RATIO * VBUS_CAL;
 
     float vn = raw_to_v(out->raw[ADC_IDX_NTC]);
     if (vn <= 0.01f || vn >= (s_vdda - 0.01f)) {

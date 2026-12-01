@@ -132,6 +132,9 @@ int main(void)
     printf("[自检] 三相电流原始码 %u/%u/%u, 霍尔=%u%u%u\r\n",
            s_smp.raw[ADC_IDX_IOUTA], s_smp.raw[ADC_IDX_IOUTB], s_smp.raw[ADC_IDX_IOUTC],
            (Hall_ReadRaw() >> 2) & 1u, (Hall_ReadRaw() >> 1) & 1u, Hall_ReadRaw() & 1u);
+    /* 原始码留着方便一点定标：母线电压分压比、母线电流零点都能反算 */
+    printf("[自检] 原始码 VBUS=%u CBUS=%u NTC=%u\r\n",
+           s_smp.raw[ADC_IDX_VBUS], s_smp.raw[ADC_IDX_CBUS], s_smp.raw[ADC_IDX_NTC]);
 
     /* 功率板没上电时，P2 上所有模拟量都是悬空的：
      * 相电流会乱跳几十安、NTC 显示七八十度、IBUS 也有几安，全是假值。

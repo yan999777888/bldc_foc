@@ -97,6 +97,8 @@ static float     s_spd_target   = 300.0f; /* 速度模式目标 rpm，可由串口改 */
 static int32_t   s_pos_target   = 0;    /* 位置模式目标 count */
 static float     s_pos_int      = 0.0f; /* 位置环速度积分 */
 static int8_t    s_pos_dir      = 1;    /* 位置模式当前方向 */
+static int32_t   s_pos_best     = 0x7FFFFFFF; /* 位置模式见过的最小误差 */
+static uint32_t  s_pos_ok_ms    = 0;    /* 上次刷新最小误差的时刻 */
 
 /* 按键 */
 typedef struct {
@@ -265,6 +267,17 @@ static void task_position(void)
 
     float rpm_u = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
     float vmeas = (float)Hall_GetDir() * rpm_u;
+
+    /* 安全：3 秒内位置误差没有变小，说明方向反了 / 堵转 / 推不动，
+     * 继续推会一路跑飞，直接停机 */
+    uint32_t now = HAL_GetTick();
+    if (aperr < s_pos_best) {
+        s_pos_best    = aperr;
+        s_pos_ok_ms   = now;
+    } else if ((uint32_t)(now - s_pos_ok_ms) > 3000u) {
+        motor_stop("位置无进展(方向反/堵转)");
+        return;
+    }
 
     /* 到位：误差进死区、转速也降下来了 -> 断电滑行 */
     if (aperr <= POS_DEADBAND && fabsf(vmeas) < 30.0f) {
@@ -464,9 +477,11 @@ static void motor_start(mode_e m)
     if (m == MODE_POS) {
         /* 按目标位置决定初始方向 */
         int32_t perr0 = s_pos_target - Hall_GetCount();
-        s_pos_dir = (perr0 >= 0) ? 1 : -1;
+        s_pos_dir  = (perr0 >= 0) ? 1 : -1;
         DRV_SetDirection(s_pos_dir);
-        s_pos_int = 0.0f;
+        s_pos_int  = 0.0f;
+        s_pos_best = (perr0 >= 0) ? perr0 : -perr0;
+        s_pos_ok_ms = HAL_GetTick();
     }
 
     if (m == MODE_OPENLOOP) {

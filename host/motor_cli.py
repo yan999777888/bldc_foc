@@ -42,7 +42,7 @@ def main():
         m.send(args.send)
 
     print(f"# 已连接 {args.port} @ {args.baud}")
-    print("#    时间  模式      位置     圈数    转速    IA     IB     IC   母线A 母线V  温度  占空比  故障")
+    print("#    时间  模式      位置     圈数    转速    IA     IB     IC   母线A 母线V  温度  占空比 霍尔  故障")
 
     t_end = time.time() + args.seconds if args.seconds > 0 else None
     try:
@@ -55,7 +55,7 @@ def main():
             print(f"{st.ms:>8d} {st.mode_name:>6s} {st.pos:>8d} {st.revs:>+8.2f} "
                   f"{st.rpm:>7.1f} {st.ia:>6.2f} {st.ib:>6.2f} {st.ic:>6.2f} "
                   f"{st.ibus:>6.2f} {st.vbus:>6.2f} {st.temp:>5.1f} "
-                  f"{st.duty * 100:>5.1f}%  {st.fault_text}")
+                  f"{st.duty * 100:>5.1f}%  {st.hall_str:>3s}  {st.fault_text}")
     except KeyboardInterrupt:
         pass
     finally:

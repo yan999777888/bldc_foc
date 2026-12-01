@@ -45,6 +45,7 @@ proto_cmd_t PROTO_Poll(void)
     case 'A': case 'a': c.id = CMD_KP;     c.arg = v; break;
     case 'B': case 'b': c.id = CMD_KI;     c.arg = v; break;
     case 'D': case 'd': c.id = CMD_DIAG;   c.arg = 0; break;
+    case 'I': case 'i': c.id = CMD_INFO;   c.arg = 0; break;
     case '?':           c.id = CMD_QUERY;  c.arg = 0; break;
     default:            c.id = CMD_BAD;    c.arg = 0; break;
     }
@@ -61,16 +62,26 @@ void PROTO_Init(void)
 void PROTO_Telemetry(uint32_t ms, uint8_t mode, int32_t pos, int32_t rpm10,
                      int32_t ia, int32_t ib, int32_t ic, int32_t ibus,
                      int32_t vbus, int32_t temp10, uint16_t duty,
-                     uint16_t flags)
+                     uint16_t flags, uint8_t hall)
 {
-    char buf[128];
+    char buf[144];
     int n = snprintf(buf, sizeof(buf),
-                     "$T,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%u\n",
+                     "$T,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%u,%u\n",
                      (unsigned long)ms, (unsigned)mode,
                      (long)pos, (long)rpm10,
                      (long)ia, (long)ib, (long)ic,
                      (long)ibus, (long)vbus, (long)temp10,
-                     (unsigned)duty, (unsigned)flags);
+                     (unsigned)duty, (unsigned)flags, (unsigned)hall);
+    if (n > 0) {
+        UART_SendString(buf);
+    }
+}
+
+void PROTO_Info(const char *ver, int32_t vdda_mv, uint8_t pole_pairs)
+{
+    char buf[96];
+    int n = snprintf(buf, sizeof(buf), "$I,%s,%ld,%u,%s,%s\n",
+                     ver, (long)vdda_mv, (unsigned)pole_pairs, __DATE__, __TIME__);
     if (n > 0) {
         UART_SendString(buf);
     }

@@ -3,29 +3,20 @@
 """
 电机驱动库（跨平台：Windows / Ubuntu 20.04）
 
-只依赖 pyserial，可以被 GUI、命令行、以及后面的导航节点直接 import：
+只依赖 pyserial，可以被 GUI、命令行、调试向导、以及后面的导航节点直接 import：
 
-    from motor_api import MotorController, MODE_POS
+    from motor_api import MotorController
 
-    m = MotorController("/dev/ttyUSB0")      # Windows 用 "COM5"
-    m.open()
-    m.zero()                                  # 位置清零
-    m.move_revs(2.0)                          # 正转 2 圈（电机轴）
-    st = m.read_state()
-    print(st.pos, st.rpm, st.revs)
-    m.stop()
-    m.close()
-
-也可以当上下文管理器用：
-
-    with MotorController("COM5") as m:
-        m.set_speed(300)
-        for st in m.stream(seconds=5):
-            print(st.rpm)
+    with MotorController("/dev/ttyUSB0") as m:      # Windows 用 "COM5"
+        m.zero()
+        m.move_revs(1)                              # 电机轴转 1 圈
+        st = m.read_state()
+        print(st.pos, st.rpm, st.hall_str, st.fault_text)
 
 协议（固件 bsp_proto.c 实现，文本行，'\\n' 结尾）：
-    下发  P<count> R<圈> V<rpm> Q<mA> M<0..4> S Z F<hz> A<kp*1000> B<ki*1e6> ?
-    上行  $T,ms,mode,pos,rpm10,ia,ib,ic,ibus,vbus,temp10,duty,flags
+    下发  P<count> R<圈> V<rpm> Q<mA> M<0..4> S Z F<hz> A<kp*1000> B<ki*1e6> D I ?
+    上行  $T,ms,mode,pos,rpm10,ia,ib,ic,ibus,vbus,temp10,duty,flags,hall
+          $I,ver,vdda_mV,pole_pairs,date,time
           $E,code,msg
 """
 
@@ -33,11 +24,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Iterator, Optional
+from typing import Iterator, List, Optional, Tuple
 
 try:
     import serial
-except ImportError:                     # 允许在没有 pyserial 的环境里 import 本模块做离线测试
+except ImportError:                     # 允许没有 pyserial 的环境做离线解析测试
     serial = None                       # type: ignore[assignment]
 
 
@@ -62,8 +53,11 @@ MODE_NAMES = {
     MODE_TORQUE: "TORQUE",
 }
 
-# 电机轴：1 圈 = 6 x 极对数 = 24 个霍尔计数（实测极对数 4）
+# 电机轴：1 圈 = 6 x 极对数 = 24 个霍尔计数（Z5BLD500 实测极对数 4）
 COUNTS_PER_REV = 24
+
+# 合法的霍尔状态（000 和 111 说明没接/没供电/线序错）
+HALL_VALID = (1, 2, 3, 4, 5, 6)
 
 FLAG_NAMES = {
     0x0001: "驱动FAULT",
@@ -83,15 +77,15 @@ def decode_flags(v: int) -> str:
     return " ".join(name for bit, name in FLAG_NAMES.items() if v & bit) or f"0x{v:04X}"
 
 
-# ---------------------------------------------------------------- 状态
+# ---------------------------------------------------------------- 数据结构
 
 @dataclass
 class MotorState:
     ms: int          # 固件上电毫秒
     mode: int
-    pos: int         # 霍尔计数
+    pos: int         # 霍尔计数（有符号）
     rpm: float       # 转速（电机轴）
-    ia: float        # A，瞬时
+    ia: float        # A，PWM 周期末瞬时值
     ib: float
     ic: float
     ibus: float      # A，母线
@@ -99,6 +93,7 @@ class MotorState:
     temp: float      # ℃
     duty: float      # 0~1
     flags: int
+    hall: int        # 霍尔原始 3bit，(HA<<2)|(HB<<1)|HC；-1 表示固件没送
 
     @property
     def mode_name(self) -> str:
@@ -106,13 +101,27 @@ class MotorState:
 
     @property
     def revs(self) -> float:
-        """位置折算成电机轴圈数。"""
         return self.pos / COUNTS_PER_REV
 
     @property
     def ipeak(self) -> float:
         """三相电流绝对值最大者，做力矩环时看这个。"""
         return max(abs(self.ia), abs(self.ib), abs(self.ic))
+
+    @property
+    def i_min_phase(self) -> float:
+        """三相里绝对值最小的那个：六步换相下悬空相应接近 0。"""
+        return min(abs(self.ia), abs(self.ib), abs(self.ic))
+
+    @property
+    def hall_str(self) -> str:
+        if self.hall < 0:
+            return "---"
+        return f"{(self.hall >> 2) & 1}{(self.hall >> 1) & 1}{self.hall & 1}"
+
+    @property
+    def hall_valid(self) -> bool:
+        return self.hall in HALL_VALID
 
     @property
     def fault_text(self) -> str:
@@ -122,7 +131,65 @@ class MotorState:
         return (f"{self.mode_name:<6s} pos={self.pos:>7d}({self.revs:+.2f}圈) "
                 f"rpm={self.rpm:>7.1f} I={self.ia:+6.2f}/{self.ib:+6.2f}/{self.ic:+6.2f} "
                 f"IBUS={self.ibus:5.2f} VBUS={self.vbus:5.2f} T={self.temp:5.1f} "
-                f"duty={self.duty * 100:5.1f}% [{self.fault_text}]")
+                f"H={self.hall_str} duty={self.duty * 100:5.1f}% [{self.fault_text}]")
+
+
+@dataclass
+class FirmwareInfo:
+    ver: str
+    vdda_mv: int
+    pole_pairs: int
+    date: str
+    time: str
+
+    @property
+    def vdda(self) -> float:
+        return self.vdda_mv / 1000.0
+
+    def __str__(self) -> str:
+        return (f"固件 {self.ver}  编译于 {self.date} {self.time}  "
+                f"VDDA={self.vdda:.3f}V  极对数={self.pole_pairs}")
+
+
+# ---------------------------------------------------------------- 解析
+
+def parse_state(text: str) -> Optional[MotorState]:
+    """解析一行 $T 帧。兼容 12 字段（旧固件，无 hall）和 13 字段。"""
+    if not text.startswith("$T,"):
+        return None
+    p = text[3:].split(",")
+    if len(p) not in (12, 13):
+        return None
+    try:
+        vals = [int(x) for x in p]
+    except ValueError:
+        return None
+    hall = vals[12] if len(vals) == 13 else -1
+    ms, mode, pos, rpm10, ia, ib, ic, ibus, vbus, temp10, duty, flags = vals[:12]
+    return MotorState(
+        ms=ms, mode=mode, pos=pos, rpm=rpm10 / 10.0,
+        ia=ia / 1000.0, ib=ib / 1000.0, ic=ic / 1000.0,
+        ibus=ibus / 1000.0, vbus=vbus / 100.0, temp=temp10 / 10.0,
+        duty=duty / 1000.0, flags=flags, hall=hall,
+    )
+
+
+def parse_info(text: str) -> Optional[FirmwareInfo]:
+    if not text.startswith("$I,"):
+        return None
+    p = text[3:].split(",")
+    if len(p) < 5:
+        return None
+    try:
+        return FirmwareInfo(
+            ver=p[0].strip(),
+            vdda_mv=int(p[1]),
+            pole_pairs=int(p[2]),
+            date=p[3].strip(),
+            time=p[4].strip(),
+        )
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------- 驱动
@@ -130,14 +197,13 @@ class MotorState:
 class MotorController:
     """一条串口对应一台电机（多电机就是多个实例，各占一个串口）。"""
 
-    def __init__(self, port: str, baud: int = 115200,
-                 timeout: float = 0.2, reset_input: bool = True):
+    def __init__(self, port: str, baud: int = 115200, timeout: float = 0.05):
         self.port = port
         self.baud = baud
         self.timeout = timeout
-        self.reset_input = reset_input
-        self._ser: Optional[serial.Serial] = None
+        self._ser = None
         self._buf = b""
+        self._lines: List[str] = []
 
     # -------------------------------------------------- 连接
     def open(self) -> "MotorController":
@@ -146,8 +212,9 @@ class MotorController:
         _require_pyserial()
         self._ser = serial.Serial(self.port, self.baud, timeout=self.timeout)
         time.sleep(0.25)                    # 等 USB-TTL 稳定
-        if self.reset_input:
-            self._ser.reset_input_buffer()
+        self._ser.reset_input_buffer()
+        self._buf = b""
+        self._lines.clear()
         return self
 
     def close(self) -> None:
@@ -160,6 +227,10 @@ class MotorController:
             self._ser.close()
         self._ser = None
 
+    @property
+    def is_open(self) -> bool:
+        return bool(self._ser and self._ser.is_open)
+
     def __enter__(self) -> "MotorController":
         return self.open()
 
@@ -168,21 +239,57 @@ class MotorController:
 
     # -------------------------------------------------- 收发
     def send(self, text: str) -> None:
-        if not self._ser or not self._ser.is_open:
+        if not self.is_open:
             raise RuntimeError("串口未打开")
         self._ser.write((text.strip() + "\n").encode("ascii"))
 
-    def _read_lines(self) -> list[str]:
-        if not self._ser or not self._ser.is_open:
+    def _fill(self, wait: float = 0.03) -> None:
+        if not self.is_open:
             raise RuntimeError("串口未打开")
-        chunk = self._ser.read(4096)
+        old = self._ser.timeout
+        self._ser.timeout = wait
+        try:
+            chunk = self._ser.read(4096)
+        finally:
+            self._ser.timeout = old
         if chunk:
             self._buf += chunk
-        lines = []
         while b"\n" in self._buf:
             line, self._buf = self._buf.split(b"\n", 1)
-            lines.append(line.decode("ascii", errors="replace").strip())
-        return lines
+            # 固件里的中文 printf 是 GB2312，这里按 ascii 兜底即可（协议帧全是 ascii）
+            text = line.decode("ascii", errors="replace").strip()
+            if text:
+                self._lines.append(text)
+
+    def poll_lines(self, timeout: float = 0.2, max_lines: int = 4000) -> List[str]:
+        """在 timeout 窗口内收一次数据，返回所有完整行（$T / $I / $E / 中文日志都算）。"""
+        t_end = time.time() + timeout
+        while time.time() < t_end and not self._lines:
+            self._fill(0.03)
+        out = self._lines[:max_lines]
+        del self._lines[:len(out)]
+        return out
+
+    def read_state(self, timeout: float = 0.5) -> Optional[MotorState]:
+        """等一帧遥测，超时返回 None（其它行会被丢弃，需要保留请用 poll_lines）。"""
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            for text in self.poll_lines(0.05):
+                st = parse_state(text)
+                if st:
+                    return st
+        return None
+
+    def read_info(self, timeout: float = 0.8) -> Optional[FirmwareInfo]:
+        """发 I 命令取固件信息。老固件不支持时返回 None。"""
+        self.send("I")
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            for text in self.poll_lines(0.05):
+                info = parse_info(text)
+                if info:
+                    return info
+        return None
 
     # -------------------------------------------------- 指令
     def set_mode(self, mode: int) -> None:
@@ -205,35 +312,81 @@ class MotorController:
         self.send(f"Q{int(round(amps * 1000))}")
 
     def stop(self) -> None:
+        """停机，并把这次停机产生的 $E 事件读掉。
+
+        重要：如果不清掉，这个事件会残留到下一项自动测试的采集窗口里，
+        让下一项误判成"触发保护停机"。这个坑是在模拟器上跑出来的。"""
         self.send("S")
+        time.sleep(0.06)
+        self.flush_input()
+
+    def flush_input(self, quiet: float = 0.12, max_time: float = 0.6) -> None:
+        """把串口里残留的数据读掉丢弃，直到安静 quiet 秒。"""
+        t_end = time.time() + max_time
+        last = time.time()
+        while time.time() < t_end:
+            if self.poll_lines(0.03):
+                last = time.time()
+            elif time.time() - last >= quiet:
+                break
 
     def zero(self) -> None:
         self.send("Z")
 
     def set_rate(self, hz: int) -> None:
-        self.send(f"F{int(hz)}")
+        self.send(f"F{int(max(1, min(50, hz)))}")
 
     def query(self) -> None:
         self.send("?")
 
     def set_current_gains(self, kp: float, ki: float) -> None:
-        """电流环在线整定。kp 单位 占空比/A，ki 单位 占空比/(A·拍)，1 拍 = 50us。"""
+        """电流环在线整定。kp: 占空比/A；ki: 占空比/(A·拍)，1 拍 = 50us。"""
         self.send(f"A{int(round(kp * 1000))}")
         self.send(f"B{int(round(ki * 1e6))}")
 
     def diag(self) -> None:
         self.send("D")
 
-    # -------------------------------------------------- 读状态
-    def read_state(self, timeout: float = 0.5) -> Optional[MotorState]:
-        """等一帧遥测，超时返回 None。"""
-        t_end = time.time() + timeout
+    # -------------------------------------------------- 高级
+    def collect(self, seconds: float, rate_hz: Optional[int] = None
+                ) -> Tuple[List[MotorState], List[str]]:
+        """采集一段时间的遥测，返回 (状态列表, 非遥测行列表)。
+
+        非遥测行里包含 `$E,...` 事件和固件的中文 printf，排查问题时很有用。
+        """
+        if rate_hz:
+            self.set_rate(rate_hz)
+            time.sleep(0.05)
+        states: List[MotorState] = []
+        others: List[str] = []
+        t_end = time.time() + seconds
         while time.time() < t_end:
-            for text in self._read_lines():
-                st = self._parse(text)
+            for text in self.poll_lines(0.05):
+                st = parse_state(text)
                 if st:
-                    return st
-        return None
+                    states.append(st)
+                else:
+                    others.append(text)
+        return states, others
+
+    def wait_settle(self, timeout: float = 10.0, quiet: float = 0.5,
+                    rpm_eps: float = 8.0) -> Optional[MotorState]:
+        """等到转速连续 quiet 秒小于 rpm_eps，返回最后一帧；超时返回 None。"""
+        t_end = time.time() + timeout
+        calm_since = None
+        last = None
+        while time.time() < t_end:
+            st = self.read_state(timeout=0.1)
+            if st is None:
+                continue
+            last = st
+            if abs(st.rpm) < rpm_eps:
+                calm_since = calm_since or time.time()
+                if time.time() - calm_since >= quiet:
+                    return last
+            else:
+                calm_since = None
+        return last
 
     def stream(self, seconds: float = 0.0, count: int = 0) -> Iterator[MotorState]:
         """持续产出遥测帧。seconds=0 且 count=0 时一直跑到 Ctrl-C。"""
@@ -248,21 +401,3 @@ class MotorController:
             if st:
                 n += 1
                 yield st
-
-    @staticmethod
-    def _parse(text: str) -> Optional[MotorState]:
-        if not text.startswith("$T,"):
-            return None
-        p = text[3:].split(",")
-        if len(p) != 12:
-            return None
-        try:
-            ms, mode, pos, rpm10, ia, ib, ic, ibus, vbus, temp10, duty, flags = (int(x) for x in p)
-        except ValueError:
-            return None
-        return MotorState(
-            ms=ms, mode=mode, pos=pos, rpm=rpm10 / 10.0,
-            ia=ia / 1000.0, ib=ib / 1000.0, ic=ic / 1000.0,
-            ibus=ibus / 1000.0, vbus=vbus / 100.0, temp=temp10 / 10.0,
-            duty=duty / 1000.0, flags=flags,
-        )

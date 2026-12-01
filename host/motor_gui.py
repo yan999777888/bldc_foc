@@ -34,6 +34,9 @@ except ImportError:  # pragma: no cover
     serial = None
     list_ports = None
 
+# 协议解析和调试工具共用同一份实现，避免两边字段顺序不一致
+from motor_api import parse_state, parse_info
+
 MODE_NAMES = {0: "停止", 1: "开环", 2: "速度", 3: "位置", 4: "力矩"}
 
 FLAG_BITS = [
@@ -258,7 +261,7 @@ class MotorGUI(tk.Tk):
         self.vars = {}
         fields = [("模式", "mode"), ("位置", "pos"), ("转速 rpm", "rpm"),
                   ("IA A", "ia"), ("IB A", "ib"), ("IC A", "ic"),
-                  ("相电流峰值 A", "ipeak"),
+                  ("相电流峰值 A", "ipeak"), ("霍尔", "hall"),
                   ("母线 A", "ibus"), ("母线 V", "vbus"), ("温度 ℃", "temp"),
                   ("占空比", "duty"), ("故障", "flags")]
         for i, (label, key) in enumerate(fields):
@@ -366,22 +369,21 @@ class MotorGUI(tk.Tk):
 
     def _handle_line(self, text: str):
         if text.startswith("$T,"):
-            parts = text[3:].split(",")
-            if len(parts) != 12:
+            st = parse_state(text)
+            if st is None:
                 return
-            try:
-                ms, mode, pos, rpm10, ia, ib, ic, ibus, vbus, temp10, duty, flags = [int(x) for x in parts]
-            except ValueError:
-                return
-            self._update_status(ms, mode, pos, rpm10 / 10.0, ia / 1000.0, ib / 1000.0,
-                                ic / 1000.0, ibus / 1000.0, vbus / 100.0, temp10 / 10.0,
-                                duty / 1000.0, flags)
+            self._update_status(st.ms, st.mode, st.pos, st.rpm, st.ia, st.ib, st.ic,
+                                st.ibus, st.vbus, st.temp, st.duty, st.flags, st.hall)
+        elif text.startswith("$I,"):
+            info = parse_info(text)
+            self.log(f"固件信息: {info}" if info else text)
         elif text.startswith("$E,"):
             self.log("事件: " + text[3:])
         else:
             self.log(text)
 
-    def _update_status(self, ms, mode, pos, rpm, ia, ib, ic, ibus, vbus, temp, duty, flags):
+    def _update_status(self, ms, mode, pos, rpm, ia, ib, ic, ibus, vbus, temp, duty, flags,
+                       hall=-1):
         self.vars["mode"].set(MODE_NAMES.get(mode, str(mode)))
         self.vars["pos"].set(str(pos))
         self.vars["rpm"].set(f"{rpm:.1f}")
@@ -389,6 +391,11 @@ class MotorGUI(tk.Tk):
         self.vars["ib"].set(f"{ib:+.2f}")
         self.vars["ic"].set(f"{ic:+.2f}")
         self.vars["ipeak"].set(f"{max(abs(ia), abs(ib), abs(ic)):.2f}")
+        if hall < 0:
+            self.vars["hall"].set("--")
+        else:
+            self.vars["hall"].set(f"{(hall >> 2) & 1}{(hall >> 1) & 1}{hall & 1}"
+                                  + ("" if hall not in (0, 7) else " !"))
         self.vars["ibus"].set(f"{ibus:.2f}")
         self.vars["vbus"].set(f"{vbus:.2f}")
         self.vars["temp"].set(f"{temp:.1f}")

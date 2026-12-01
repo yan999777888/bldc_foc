@@ -12,7 +12,36 @@ sudo apt update && sudo apt install -y python3-tk
 # Windows 不需要额外装，python 自带 tkinter
 ```
 
-## 2. 图形界面
+## 2. 调试向导（第一次上机就先跑它）
+
+```bash
+python3 motor_debug.py
+```
+
+左边是 `debug_plan.py` 里的 26 个步骤，按 **通信 → 电源/模拟量 → 霍尔 → 六步换相 →
+速度环 → 力矩环 → 位置环** 排好序。选一步，右边看【目的/操作/判据/安全/不通过怎么办】，
+点『执行本步』：
+
+- **自动步骤**（22 个）会自己采集、自己判定，结论写进“上次结果”
+- **人工步骤**（4 个）观察后点『标记通过 / 失败』
+
+状态存在 `debug_results.json`，『导出报告』生成 Markdown。
+完整计划（不运行工具也能看）：[`../docs/待调试计划.md`](../docs/待调试计划.md)。
+
+**改完上位机代码先跑这两个（不需要硬件）：**
+
+```bash
+python3 selftest.py        # 协议解析 / 计划完整性 / 报告导出
+python3 fake_motor.py      # 用串口模拟器跑完全部 20 项自动测试
+```
+
+`fake_motor.py` 会冒充固件回应指令，把 `debug_plan.py` 里每个自动判据都跑一遍。
+写错属性名、除零、死循环这几类问题在真机上是"点了没反应"，在这里会直接报出来
+（本轮就靠它抓到了两个漏发指令的 bug）。
+
+> 会转电机的步骤会弹确认框，先确认电机已架空、周围没有人和线缆。
+
+## 3. 手动控制面板
 
 ```bash
 python3 motor_gui.py          # Ubuntu
@@ -31,7 +60,7 @@ python motor_gui.py           # Windows
 
 连接成功后会自动设置遥测频率 20Hz。故障位会翻译成中文（欠压/过压/过流/过温/堵转/霍尔异常）。
 
-## 3. 命令行版（无界面 / SSH / 脚本）
+## 4. 命令行版（无界面 / SSH / 脚本）
 
 ```bash
 # 只看遥测
@@ -46,7 +75,7 @@ python3 motor_cli.py COM5 --script "Z,V300" --seconds 10
 
 退出时（Ctrl+C）会自动发送 `S` 停机。
 
-## 4. 协议速查
+## 5. 协议速查
 
 **下发**（每行一条，`\n` 结尾；不勾"发送新行"也可，固件有 100ms 超时成帧）
 
@@ -60,6 +89,7 @@ python3 motor_cli.py COM5 --script "Z,V300" --seconds 10
 | `S` | 停机 | |
 | `Z` | 位置清零 | |
 | `F<hz>` | 遥测频率 1~50 | `F20` |
+| `I` | 固件信息 | |
 | `A<kp×1000>` | 电流环 Kp 在线整定 | `A40` = 0.04 |
 | `B<ki×1e6>` | 电流环 Ki 在线整定 | `B600` = 0.0006 |
 | `D` | 打印一次瞬时采样（诊断采样链路） | |
@@ -71,8 +101,9 @@ python3 motor_cli.py COM5 --script "Z,V300" --seconds 10
 **上行**
 
 ```
-$T,<ms>,<mode>,<pos>,<rpm×10>,<ia_mA>,<ib_mA>,<ic_mA>,<ibus_mA>,<vbus_10mV>,<temp×10>,<duty×1000>,<flags>
-$E,<code>,<msg>
+$T,<ms>,<mode>,<pos>,<rpm×10>,<ia_mA>,<ib_mA>,<ic_mA>,<ibus_mA>,<vbus_10mV>,<temp×10>,<duty×1000>,<flags>,<hall>
+$I,<版本>,<VDDA_mV>,<极对数>,<编译日期>,<编译时间>
+$E,<code>,<msg>          code=9 表示停机
 ```
 
 `flags` 位定义：`0x0001` FAULT、`0x0002` 欠压、`0x0004` 过压、`0x0008` 过流、
@@ -80,7 +111,7 @@ $E,<code>,<msg>
 
 **跨平台注意**：串口名 Windows 是 `COM5`，Ubuntu 是 `/dev/ttyUSB0`（需要 `sudo usermod -aG dialout $USER` 后重新登录才有权限）。
 
-## 5. 给导航层用的库（motor_api.py）
+## 6. 给导航层用的库（motor_api.py）
 
 不需要图形界面，也不依赖 tkinter，直接 import：
 
@@ -105,7 +136,7 @@ stop / zero / set_rate / query / set_current_gains / diag / read_state / stream`
 
 多电机就是多个实例，各占一个串口。
 
-## 6. 单位换算
+## 7. 单位换算
 
 ```
 1 count = 1 个霍尔边沿 = 1/24 圈（电机轴，4 极对）

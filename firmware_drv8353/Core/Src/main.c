@@ -33,6 +33,9 @@
  *                              可调参数
  * ========================================================================== */
 
+/* 固件版本，只用于上位机核对"烧进去的到底是哪一版"，改动控制逻辑时手动加一 */
+#define FW_VER                  "1.5"
+
 /* ★电机极对数：断电手转一圈，数霍尔完整循环几次（100->110->...->101->100）。
  * Z5BLD500-48GU-30S 实测：手转一圈 E=24 个边沿 -> 24/6 = 4 极对（8 极）。 */
 #define MOTOR_POLE_PAIRS        4u
@@ -72,7 +75,7 @@
 #define POS_KP_V                0.0008f /* 速度环 P */
 #define POS_KI_V                0.000015f/* 速度环 I（1kHz） */
 #define POS_DUTY_MAX            0.50f   /* 位置模式占空比上限 */
-#define POS_DEADBAND            3       /* 到位判定：±3 count（约 1/8 圈） */
+#define POS_DEADBAND            2       /* 到位判定：±2 count = ±30 度电角度（1 count = 15 度机械角） */
 
 /* 力矩（电流）环。反馈是三相电流绝对值最大者（六步换相下任何时刻只有两相导通）。
  *
@@ -726,6 +729,9 @@ static void motor_stop(const char *why)
     Hall_Reset();
 
     printf("[停机] 原因: %s\r\n", why);
+    /* 再发一条机器可读的停机事件：上位机（尤其是自动测试）靠它判断
+     * "是保护动作停的"还是"还在跑"，不能只靠解析中文 printf。 */
+    PROTO_Event(9, "stop");
     HAL_GPIO_WritePin(LED_G_PORT, LED_G_PIN, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LED_R_PORT, LED_R_PIN, GPIO_PIN_RESET);   /* 红灯亮 */
 }
@@ -967,6 +973,10 @@ static void task_cmd(void)
         printf("[整定] Ki=%d/1000000\r\n", (int)c.arg);
         break;
 
+    case CMD_INFO:
+        PROTO_Info(FW_VER, (int32_t)(ADC_GetVdda() * 1000.0f), MOTOR_POLE_PAIRS);
+        break;
+
     case CMD_ZERO:
         motor_stop("清零");
         Hall_ZeroCount();
@@ -1029,7 +1039,8 @@ static void task_telemetry(void)
                     (int32_t)(s_smp.vbus * 100.0f),
                     (int32_t)(s_smp.temp_c * 10.0f),
                     (uint16_t)(s_duty * 1000.0f),
-                    fl);
+                    fl,
+                    Hall_ReadRaw());
 }
 
 /* ==========================================================================

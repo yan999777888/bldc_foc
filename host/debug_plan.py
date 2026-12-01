@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+待调试计划：步骤定义 + 自动判据
+
+被两处复用：
+    motor_debug.py   调试向导 GUI（点一下就把这一步跑完并给结论）
+    --export-plan    导出成 Markdown 文档
+
+自动测试函数签名：  fn(m: MotorController) -> (ok: bool, detail: str)
+
+约定：
+    * 所有会动电机/使能驱动器的测试，结束时一定调用 m.stop()
+    * 判据写在返回的 detail 里，方便失败时直接看到"差多少"
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
+
+from motor_api import (COUNTS_PER_REV, MODE_OPEN, MODE_POS, MODE_SPEED,
+                       MODE_TORQUE, MotorController, MotorState)
+
+Result = Tuple[bool, str]
+
+
+# ============================================================================
+#                              步骤定义
+# ============================================================================
+
+@dataclass
+class Step:
+    sid: str
+    group: str
+    title: str
+    purpose: str
+    how: str
+    expect: str
+    hint: str
+    auto: Optional[str] = None      # 自动测试函数名，None = 只能人工判断
+    spins: bool = False             # 执行时电机会转（GUI 要弹确认）
+    safety: str = ""
+
+
+PLAN: List[Step] = [
+
+    # ------------------------------------------------------------------ 0
+    Step(
+        sid="0.1", group="0 通信",
+        title="串口连通与遥测",
+        purpose="确认 USB-TTL 双向都通、固件在正常发遥测帧。",
+        how="USB-TTL 接 USART3（P10 拨到 ATK-MODULE 侧），选中串口后点『执行』。",
+        expect="2 秒内收到 ≥8 帧（约 20Hz），时间戳连续。",
+        hint="收不到：先确认 USB-TTL 的 TXD 接到了板子的 PB11(RX)、GND 共地；"
+             "再确认 P10 跳线在 ATK-MODULE 侧而不是 RS232 侧。",
+        auto="t_link",
+    ),
+    Step(
+        sid="0.2", group="0 通信",
+        title="固件版本与编译时间",
+        purpose="确认烧进去的是带同步采样+20kHz 电流环的那一版，不是旧 hex。",
+        how="点『执行』。",
+        expect="返回 $I 帧，版本 ≥ 1.5。",
+        hint="没有 $I 帧 = 固件还是旧版，重新烧 bldc_foc/firmware_drv8353/MDK-ARM/Objects/DRV8353.hex。",
+        auto="t_info",
+    ),
+    Step(
+        sid="0.3", group="0 通信",
+        title="遥测频率可设",
+        purpose="后面做阶跃测试要靠 50Hz 采样，先确认 F 命令生效。",
+        how="点『执行』（会设 20Hz 再测）。",
+        expect="实测 14~26Hz。",
+        hint="频率明显偏低：串口被别的程序占用、或 USB-TTL 波特率不稳。",
+        auto="t_rate",
+    ),
+
+    # ------------------------------------------------------------------ 1
+    Step(
+        sid="1.1", group="1 电源与模拟量",
+        title="母线电压",
+        purpose="验证 124k/4.7k 分压 + VDDA 换算是否正确。",
+        how="接上功率板电源，点『执行』。",
+        expect="平均值 8~32V，且波动极差 ≤2V。",
+        hint="读数偏高约 1%：VDDA 用了名义 3.3V；偏差大：查分压电阻或引脚接错。"
+             "波动大：功率板与开发板之间多接几根 GND。",
+        auto="t_vbus",
+    ),
+    Step(
+        sid="1.2", group="1 电源与模拟量",
+        title="NTC 温度",
+        purpose="验证 NTC 分压与 B3950 换算。",
+        how="室温下点『执行』；想看变化可以手指捏住 NTC 再跑一次。",
+        expect="0~70℃，且不是 -99（-99 表示 NTC 没接或断线）。",
+        hint="恒为 -99：NTC 没接或引脚接错（PC1）。数值离谱：查 NTC 是不是 10k/B3950。",
+        auto="t_temp",
+    ),
+    Step(
+        sid="1.3", group="1 电源与模拟量",
+        title="母线电流零点",
+        purpose="INA180 是单向放大，0A 应对应 0V；这里检查零点补偿是否生效。",
+        how="电机不转、驱动器不使能时点『执行』。",
+        expect="静止时 |IBUS| 平均 ≤0.3A。",
+        hint="偏大：标定时驱动器还在使能，或 2mΩ 采样电阻/INA180 有问题。",
+        auto="t_ibus_zero",
+    ),
+    Step(
+        sid="1.4", group="1 电源与模拟量",
+        title="相电流零点（使能后）",
+        purpose="DRV8353 的电流放大器在 ENABLE=0 时是关断的，输出 0V 不是 1.65V 中点。"
+                "必须在使能后重标零点，否则三相会凭空读出上百安。",
+        how="点『执行』（会进入力矩模式、目标 0A，驱动器使能但不转）。",
+        expect="使能后静止，三相最大 |I| ≤0.8A。",
+        hint="偏几安：放大器失调大或零点标定被打断。先重跑一次；仍偏就查 IOUT 三根线是否接对。",
+        auto="t_iphase_zero",
+        safety="会短暂使能驱动器，电机应保持静止；首次做请架空电机。",
+    ),
+    Step(
+        sid="1.5", group="1 电源与模拟量",
+        title="VDDA 实测值",
+        purpose="ADC 参考是 VDDA 而不是 3.3V 名义值，差 1% 电压和电流就整体偏 1%。",
+        how="点『执行』（读 $I 帧里的值）。",
+        expect="3.15~3.45V。",
+        hint="明显偏低：板子 3.3V 轨带载不足，或 VREFINT 校准值读错。",
+        auto="t_vdda",
+    ),
+
+    # ------------------------------------------------------------------ 2
+    Step(
+        sid="2.1", group="2 霍尔",
+        title="静止霍尔状态合法",
+        purpose="000/111 说明霍尔没供电、没接、或线序错。",
+        how="电机静止（可断电），点『执行』。",
+        expect="静止时是 100/110/010/011/001/101 之一，且不跳变。",
+        hint="111：霍尔没供电（Vcc 接 P2-1 的 +5V 或开发板 5V）或三根信号线都没接。"
+             "000：GND 没接。跳变：接触不良或干扰。",
+        auto="t_hall_state",
+    ),
+    Step(
+        sid="2.2", group="2 霍尔",
+        title="手转一圈：计数与极对数",
+        purpose="验证霍尔序列正确、并确认极对数（当前固件按 4 极对算转速）。",
+        how="点『执行』后，12 秒内用手把**电机轴**（不是减速箱输出轴）**朝一个方向**转整一圈，"
+            "转完停住等它采样结束。",
+        expect="位置变化 ≈24 count（±2），即 6×4，对应 4 极对。",
+        hint="差值不是 24：极对数不是 4，或霍尔线序反了。差值 0：转的是减速箱输出轴；"
+             "差值乱跳：霍尔线接触不良。",
+        auto="t_hall_turn",
+    ),
+
+    # ------------------------------------------------------------------ 3
+    Step(
+        sid="3.1", group="3 六步换相",
+        title="开环起转与方向",
+        purpose="确认三相接线顺序对、电机能自己转起来、保护不误动作。",
+        how="架空电机后点『执行』（跑 4 秒开环，占空比 8%）。",
+        expect="转速升到 >30rpm，位置持续变化，没有 FAULT/过流停机。",
+        hint="不转：三相粗线没接好或接到 VCC/GND 上了。转一下就停：触发过流保护，"
+             "查相序或绕组是否短路。",
+        auto="t_openloop", spins=True,
+        safety="电机会转，务必架空、不要带负载、手离开转轴。",
+    ),
+    Step(
+        sid="3.2", group="3 六步换相",
+        title="三相电流形态",
+        purpose="六步换相任何时刻只有两相导通、第三相悬空，电流读数必须满足这个形态。",
+        how="点『执行』（先进速度模式跑稳，再 50Hz 采 2 秒）。",
+        expect="≥70% 的帧满足：最大相电流 >1A，且最小相电流接近 0。",
+        hint="三相都很大或都接近 0：采样窗口不在下桥导通段，或 IOUT 接线错。"
+             "这是电流环的地基，不通过不要往下做。",
+        auto="t_current_shape", spins=True,
+        safety="电机会以 300rpm 空载运行。",
+    ),
+    Step(
+        sid="3.3", group="3 六步换相",
+        title="母线电流自洽",
+        purpose="六步换相下 IBUS ≈ 相电流 × 占空比，用来交叉验证电流采样与占空比。",
+        how="点『执行』（速度模式 300rpm 采 2.5 秒）。",
+        expect="比值 k = IBUS/(I×duty) 在 0.45~1.8 之间（理想 1.0）。",
+        hint="k 远小于 1：IBUS 偏小或相电流偏大；k 远大于 1：相电流偏小（采样窗口问题）。",
+        auto="t_bus_consistency", spins=True,
+        safety="电机会以 300rpm 空载运行。",
+    ),
+
+    # ------------------------------------------------------------------ 4
+    Step(
+        sid="4.1", group="4 速度环",
+        title="300rpm 稳态",
+        purpose="速度 PI 是否收敛、有没有持续振荡。",
+        how="点『执行』（V300 跑 4 秒后采 3 秒）。",
+        expect="平均转速与 300 的偏差 ≤30rpm，标准差 ≤25rpm。",
+        hint="到不了：占空比顶到 SPEED_DUTY_MAX，或负载太重。振荡：减小 SPEED_KP、加大 SPEED_KI。",
+        auto="t_speed_steady", spins=True,
+        safety="电机会以 300rpm 空载运行。",
+    ),
+    Step(
+        sid="4.2", group="4 速度环",
+        title="调速跟随 150→450",
+        purpose="验证不同转速下的稳态精度。",
+        how="点『执行』（自动跑两段）。",
+        expect="150rpm 段误差 ≤20，450rpm 段误差 ≤50。",
+        hint="高速段跟不上：反电动势接近母线电压，属正常上限；可提高母线电压或降目标。",
+        auto="t_speed_track", spins=True,
+        safety="电机会升到 450rpm 空载。",
+    ),
+    Step(
+        sid="4.3", group="4 速度环",
+        title="加载恢复（人工）",
+        purpose="速度环带载能力：手加负载后转速应能拉回来。",
+        how="点『执行』开始后，用手（或布）轻捏电机轴增加负载 3 秒再松开。",
+        expect="捏住时转速下降但松开后能回到 300rpm 附近；电流随之上升。",
+        hint="掉速后回不来：PI 限幅太小（SPEED_DUTY_MAX）或积分饱和。",
+        auto=None, spins=True,
+        safety="用手加负载时注意别被卷住；只捏电机轴，不要碰接线。",
+    ),
+
+    # ------------------------------------------------------------------ 5
+    Step(
+        sid="5.1", group="5 力矩环",
+        title="零目标：电流应为 0",
+        purpose="力矩环最低限度的正确性——目标 0 时不能有电流。",
+        how="点『执行』。",
+        expect="三相最大 |I| ≤0.8A，电机不转。",
+        hint="有几百毫安残余：零点漂移；有数安：符号或增益错了，先别做 5.2。",
+        auto="t_torque_zero",
+        safety="会短暂使能驱动器。",
+    ),
+    Step(
+        sid="5.2", group="5 力矩环",
+        title="阶跃 3A",
+        purpose="这是本轮改动最核心的验证：20kHz 电流环能不能把电流稳住。",
+        how="点『执行』（Q0 → Q3000，50Hz 采 2.5 秒）。",
+        expect="稳态电流 2.4~3.9A，无持续振荡。",
+        hint="冲过 4.5A 再回落：Kp 太大，用 A20 往下调。迟迟到不了 3A：Ki 太小，用 B1000 往上调。"
+             "电流乱跳不收敛：多半是 3.2 没过（采样窗口不对）。",
+        auto="t_torque_step", spins=True,
+        safety="电机会在 3A 转矩下加速，空载会越转越快，属正常。",
+    ),
+    Step(
+        sid="5.3", group="5 力矩环",
+        title="堵转保持（需手动堵转）",
+        purpose="力矩环的意义就在这里：负载变化时电流不变。",
+        how="点『执行』后，用手把电机轴捏住不让它转；工具会自动采集 6 秒并统计。",
+        expect="捏住期间电流仍在 3A 附近（2.0~4.5A），不会飙到过流。",
+        hint="捏住后电流飙升：环没闭合（反馈断了）或符号反了，立刻松手并按 KEY2。",
+        auto="t_torque_hold", spins=True,
+        safety="堵转会让绕组快速发热，单次不超过 5 秒。",
+    ),
+    Step(
+        sid="5.4", group="5 力矩环",
+        title="反向力矩",
+        purpose="验证方向切换（DRV_SetDirection 的镜像换相）在力矩模式下也正确。",
+        how="点『执行』（Q-3000，采 2.5 秒）。",
+        expect="稳态电流 2.4~3.9A，位置计数**减少**。",
+        hint="位置反而增加：方向标志没生效；完全没电流：和之前那个『反转占空比恒为 0』是同一类 bug。",
+        auto="t_torque_reverse", spins=True,
+        safety="电机会反向加速。",
+    ),
+    Step(
+        sid="5.5", group="5 力矩环",
+        title="增益整定（人工）",
+        purpose="按实际电机电感/电阻把电流环调到既不振荡也不迟钝。",
+        how="先用 A/B 命令试几组，再用『阶跃 3A』复测。建议顺序：A20→A40→A60，每档配合 B300/B600/B1000。",
+        expect="阶跃上升时间 <80ms，超调 <30%，稳态纹波 <±15%。",
+        hint="振荡就降 A；跟不上就加 B；两者都调不好说明采样链路还有问题，回到 3.2。",
+        auto=None, spins=True,
+        safety="整定过程中电机会反复加减速。",
+    ),
+
+    # ------------------------------------------------------------------ 6
+    Step(
+        sid="6.1", group="6 位置环",
+        title="相对移动一圈",
+        purpose="位置环最基本的定位精度。",
+        how="点『执行』（Z → R1，等停稳）。",
+        expect="停在 24±3 count（电机轴 1 圈）。",
+        hint="冲过头：降 POS_KP 或 POS_VMAX。差得远且报『位置无进展』：方向或计数有问题。",
+        auto="t_pos_one_rev", spins=True,
+        safety="电机会转 1 圈后停住。",
+    ),
+    Step(
+        sid="6.2", group="6 位置环",
+        title="往复重复性",
+        purpose="来回 3 次后还能不能回到原点——这是累计误差的直接体现。",
+        how="点『执行』（R1/R-1 各 3 次）。",
+        expect="每次回到原点时 |位置| ≤6 count。",
+        hint="越跑越偏：计数丢边（霍尔）或停位策略不稳。先把 2.2 和 3.2 做扎实。",
+        auto="t_pos_repeat", spins=True,
+        safety="电机会来回转 3 个来回。",
+    ),
+    Step(
+        sid="6.3", group="6 位置环",
+        title="跑飞保护（需手动堵转）",
+        purpose="方向接反或堵转时，固件应在 3 秒内自己停机，不能一路顶着。",
+        how="点『执行』后立刻用手把电机轴捏住不让它转（或直接堵住），等 6 秒。",
+        expect="6 秒内收到停机事件（$E,9,stop），日志里出现『位置无进展』。",
+        hint="一直不停：保护阈值被改过，或位置误差在缓慢减小（漏计）。",
+        auto="t_pos_runaway", spins=True,
+        safety="堵转时间短（<3s 会自动停），但要注意绕组温度。",
+    ),
+
+    # ------------------------------------------------------------------ 7
+    Step(
+        sid="7.1", group="7 FOC 预备",
+        title="电角度零位（未实现）",
+        purpose="FOC 需要知道霍尔扇区与 d 轴的固定偏移，现在还没有标定流程。",
+        how="等第 3~4 步（Clarke/Park + dq 环）实现后再做。",
+        expect="—",
+        hint="先完成 3.x 和 5.x，再进 FOC。",
+        auto=None,
+    ),
+    Step(
+        sid="7.2", group="7 FOC 预备",
+        title="SVPWM 迁移（未实现）",
+        purpose="TIM1 要从边沿对齐改成中心对齐（ARR 8399→4199），现有六步参数全部要重测。",
+        how="等前面全部通过再做。",
+        expect="—",
+        hint="这一步会作废当前所有调试结果，务必放到最后。",
+        auto=None,
+    ),
+]
+
+
+# ============================================================================
+#                              小工具
+# ============================================================================
+
+def _stats(xs: List[float]) -> Tuple[float, float, float, float]:
+    """返回 (均值, 标准差, 最小, 最大)。"""
+    n = len(xs)
+    if n == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    mean = sum(xs) / n
+    var = sum((x - mean) ** 2 for x in xs) / n
+    return mean, var ** 0.5, min(xs), max(xs)
+
+
+def _tail(states: List[MotorState], window_ms: int) -> List[MotorState]:
+    if not states:
+        return []
+    t_end = states[-1].ms
+    return [s for s in states if s.ms >= t_end - window_ms]
+
+
+def _has_stop_event(others: List[str]) -> bool:
+    return any(o.startswith("$E,9,") for o in others)
+
+
+# ============================================================================
+#                              自动测试
+# ============================================================================
+
+def t_link(m: MotorController) -> Result:
+    m.set_rate(20)
+    states, _ = m.collect(2.0)
+    if len(states) < 8:
+        return False, (f"2 秒只收到 {len(states)} 帧遥测（应 ≥8）。"
+                       "查：USB-TTL 的 TXD 是否接到板子 PB11(RX)；GND 是否共地；"
+                       "P10 跳线是否在 ATK-MODULE 侧。")
+    rate = len(states) / 2.0
+    gaps = [b.ms - a.ms for a, b in zip(states, states[1:])]
+    bad = sum(1 for g in gaps if g <= 0 or g > 500)
+    if gaps and bad > len(gaps) * 0.2:
+        return False, f"帧率 {rate:.1f}Hz，但时间戳有 {bad}/{len(gaps)} 处异常跳变，可能丢字节。"
+    return True, f"2 秒收到 {len(states)} 帧（约 {rate:.1f}Hz），时间戳连续。"
+
+
+def t_info(m: MotorController) -> Result:
+    info = m.read_info()
+    if info is None:
+        return False, "没有收到 $I 帧。固件很可能是旧版，请重新烧录最新 DRV8353.hex。"
+    return True, str(info)
+
+
+def t_rate(m: MotorController) -> Result:
+    m.set_rate(20)
+    states, _ = m.collect(2.0)
+    rate = len(states) / 2.0
+    m.set_rate(10)
+    ok = 14.0 <= rate <= 26.0
+    return ok, f"设定 20Hz，实测 {rate:.1f}Hz（判据 14~26Hz）。"
+
+
+def t_vbus(m: MotorController) -> Result:
+    states, _ = m.collect(1.5)
+    if not states:
+        return False, "没收到遥测帧。"
+    vs = [s.vbus for s in states]
+    mean, _std, lo, hi = _stats(vs)
+    ok = 8.0 <= mean <= 32.0 and (hi - lo) <= 2.0
+    return ok, (f"VBUS 平均 {mean:.2f}V，范围 {lo:.2f}~{hi:.2f}V（极差 {hi - lo:.2f}V）。"
+                "判据：8~32V 且极差 ≤2V。")
+
+
+def t_temp(m: MotorController) -> Result:
+    states, _ = m.collect(1.2)
+    if not states:
+        return False, "没收到遥测帧。"
+    mean, _std, lo, hi = _stats([s.temp for s in states])
+    ok = 0.0 <= mean <= 70.0
+    return ok, f"温度 {mean:.1f}℃（{lo:.1f}~{hi:.1f}）。判据 0~70℃，-99 表示 NTC 未接。"
+
+
+def t_ibus_zero(m: MotorController) -> Result:
+    m.stop()
+    time.sleep(0.6)
+    states, _ = m.collect(1.5)
+    if not states:
+        return False, "没收到遥测帧。"
+    mean, _std, _lo, hi = _stats([abs(s.ibus) for s in states])
+    ok = mean <= 0.3
+    return ok, f"静止母线电流平均 {mean:.3f}A，最大 {hi:.3f}A。判据 ≤0.3A。"
+
+
+def t_iphase_zero(m: MotorController) -> Result:
+    m.set_torque(0)                     # 进力矩模式、目标 0A，驱动器使能并重标零点
+    time.sleep(1.4)
+    states, _ = m.collect(1.5)
+    m.stop()
+    if not states:
+        return False, "没收到遥测帧。"
+    pk = max(s.ipeak for s in states)
+    ok = pk <= 0.8
+    return ok, f"使能后静止，三相最大 |I| = {pk:.2f}A。判据 ≤0.8A。"
+
+
+def t_vdda(m: MotorController) -> Result:
+    info = m.read_info()
+    if info is None:
+        return False, "没收到 $I 帧，读不到 VDDA（需要固件 ≥1.5）。"
+    v = info.vdda
+    ok = 3.15 <= v <= 3.45
+    return ok, f"VDDA = {v:.3f}V（判据 3.15~3.45V）。这个值参与电流和电压换算。"
+
+
+def t_hall_state(m: MotorController) -> Result:
+    m.stop()
+    time.sleep(0.5)
+    states, _ = m.collect(1.5)
+    if not states:
+        return False, "没收到遥测帧。"
+    if states[0].hall < 0:
+        return False, "固件没送霍尔字段（需 ≥1.5），无法判断。"
+    halls = [s.hall_str for s in states]
+    uniq = sorted(set(halls))
+    for h in uniq:
+        if h in ("000", "111"):
+            return False, (f"霍尔出现非法状态 {h}。"
+                           "111 = 三根信号都悬空（没供电/没接/上拉缺失）；000 = GND 没接。")
+    if len(uniq) > 2:
+        return False, f"静止时霍尔在 {uniq} 之间跳变，接触不良或有干扰。"
+    return True, f"静止霍尔 = {'/'.join(uniq)}（合法）。"
+
+
+def t_hall_turn(m: MotorController) -> Result:
+    m.stop()
+    time.sleep(0.4)
+    m.set_rate(50)
+    states, _ = m.collect(12.0)
+    if len(states) < 50:
+        return False, f"12 秒只收到 {len(states)} 帧，先解决通信问题。"
+    delta = states[-1].pos - states[0].pos
+    lo = min(s.pos for s in states) - states[0].pos
+    hi = max(s.pos for s in states) - states[0].pos
+    ad = abs(delta)
+    if ad < 1:
+        return False, (f"位置没有变化（往返范围 {lo}~{hi}）。"
+                       "要么转的是减速箱输出轴而不是电机轴，要么霍尔没信号（先做 2.1）。")
+    if 22 <= ad <= 26:
+        pp = round(ad / 6.0)
+        return True, (f"整圈位置变化 {delta:+d} count，对应 {pp} 极对（判据 24±2）。"
+                      f" 往返范围 {lo:+d}~{hi:+d}。")
+    return False, (f"整圈位置变化 {delta:+d} count，偏离 24。"
+                   f" 若确实只转了一圈：极对数不是 4（=Δcount/6），或霍尔线序反了。"
+                   f" 往返范围 {lo:+d}~{hi:+d}，若范围远大于终值说明来回转了。")
+
+
+def t_openloop(m: MotorController) -> Result:
+    m.zero()
+    time.sleep(0.5)
+    m.set_rate(20)
+    m.set_mode(MODE_OPEN)               # M1
+    time.sleep(0.5)
+    states, others = m.collect(4.0)
+    m.stop()
+    if not states:
+        return False, "没收到遥测帧。"
+    if _has_stop_event(others):
+        tail = [o for o in others if not o.startswith("$E")][-2:]
+        return False, "开环运行中被保护停机。固件日志：" + " | ".join(tail)
+    final = states[-1]
+    dp = final.pos - states[0].pos
+    ok = final.rpm > 30.0 and abs(dp) > 48
+    return ok, (f"4 秒后转速 {final.rpm:.0f}rpm，位置变化 {dp:+d} count。"
+                "判据：转速 >30rpm 且位置变化 >48。")
+
+
+def t_current_shape(m: MotorController) -> Result:
+    m.set_speed(300)
+    time.sleep(3.5)
+    m.set_rate(50)
+    states, _ = m.collect(2.0)
+    m.stop()
+    if len(states) < 20:
+        return False, f"50Hz 下 2 秒只收到 {len(states)} 帧，先解决通信。"
+    good = 0
+    for s in states:
+        m1, m3 = s.ipeak, s.i_min_phase
+        if m1 > 1.0 and m3 < max(1.5, 0.35 * m1):
+            good += 1
+    ratio = good / len(states)
+    ok = ratio >= 0.70
+    peak = _stats([s.ipeak for s in states])[0]
+    return ok, (f"{len(states)} 帧中 {good} 帧满足『两相导通、一相悬空』"
+                f"（{ratio * 100:.0f}%，判据 ≥70%），平均相电流 {peak:.2f}A。")
+
+
+def t_bus_consistency(m: MotorController) -> Result:
+    m.set_speed(300)
+    time.sleep(3.5)
+    m.set_rate(20)
+    states, _ = m.collect(2.5)
+    m.stop()
+    if len(states) < 15:
+        return False, "采样帧数不足，先解决通信。"
+    ip = _stats([s.ipeak for s in states])[0]
+    du = _stats([s.duty for s in states])[0]
+    ib = _stats([s.ibus for s in states])[0]
+    if ip * du <= 0.05:
+        return False, f"电流或占空比太小，无法验证（I={ip:.2f}A，duty={du * 100:.1f}%）。"
+    k = ib / (ip * du)
+    ok = 0.45 <= k <= 1.8
+    return ok, (f"IBUS={ib:.2f}A，相电流={ip:.2f}A，duty={du * 100:.1f}%，"
+                f"k = IBUS/(I×duty) = {k:.2f}（判据 0.45~1.8，理想 1.0）。")
+
+
+def t_speed_steady(m: MotorController) -> Result:
+    m.set_speed(300)
+    time.sleep(4.0)
+    states, _ = m.collect(3.0)
+    m.stop()
+    if len(states) < 15:
+        return False, "采样帧数不足。"
+    mean, std, lo, hi = _stats([s.rpm for s in states])
+    ok = abs(mean - 300.0) <= 30.0 and std <= 25.0
+    return ok, (f"目标 300rpm：平均 {mean:.1f}，标准差 {std:.1f}，范围 {lo:.0f}~{hi:.0f}。"
+                "判据 |误差|≤30 且 标准差≤25。")
+
+
+def t_speed_track(m: MotorController) -> Result:
+    m.set_speed(150)
+    time.sleep(3.5)
+    s1, _ = m.collect(2.0)
+    m.set_speed(450)
+    time.sleep(4.0)
+    s2, _ = m.collect(2.0)
+    m.stop()
+    if len(s1) < 10 or len(s2) < 10:
+        return False, "采样帧数不足。"
+    a = _stats([s.rpm for s in s1])[0]
+    b = _stats([s.rpm for s in s2])[0]
+    ok = abs(a - 150.0) <= 20.0 and abs(b - 450.0) <= 50.0
+    return ok, f"150rpm 段实测 {a:.0f}（判据 ±20），450rpm 段实测 {b:.0f}（判据 ±50）。"
+
+
+def t_torque_zero(m: MotorController) -> Result:
+    m.set_torque(0)
+    time.sleep(1.4)
+    states, _ = m.collect(1.5)
+    m.stop()
+    if not states:
+        return False, "没收到遥测帧。"
+    pk = max(s.ipeak for s in states)
+    ok = pk <= 0.8
+    return ok, f"目标 0A 时三相最大 |I| = {pk:.2f}A。判据 ≤0.8A。"
+
+
+def t_torque_step(m: MotorController) -> Result:
+    m.set_torque(0)                     # 先进力矩模式并让零点稳定
+    time.sleep(1.2)
+    m.set_rate(50)
+    m.set_torque(3.0)                   # ★ 真正的阶跃在这里
+    states, others = m.collect(2.5)
+    m.stop()
+    if len(states) < 20:
+        return False, "50Hz 下 2.5 秒帧数不足。"
+    if _has_stop_event(others):
+        return False, "触发了保护停机（多半是电流冲过 30A 硬限），先用 A20 降 Kp 再试。"
+    tail = _tail(states, 500)
+    steady, std, lo, hi = _stats([s.ipeak for s in tail])
+    peak = max(s.ipeak for s in states)
+    t0 = states[0].ms
+    rise = None
+    for s in states:
+        if s.ipeak >= 2.7:
+            rise = (s.ms - t0) / 1000.0
+            break
+    ok = 2.4 <= steady <= 3.9 and std <= 0.6
+    detail = (f"稳态 {steady:.2f}A（标准差 {std:.2f}，范围 {lo:.2f}~{hi:.2f}），"
+              f"峰值 {peak:.2f}A，上升时间 "
+              + (f"{rise * 1000:.0f}ms" if rise is not None else "未达到 2.7A")
+              + "。判据：稳态 2.4~3.9A 且标准差 ≤0.6。")
+    return ok, detail
+
+
+def t_torque_hold(m: MotorController) -> Result:
+    m.set_torque(0)
+    time.sleep(1.2)
+    m.set_rate(20)
+    m.set_torque(3.0)                   # ★ 输出 3A，等用户去捏
+    states, others = m.collect(6.0)
+    m.stop()
+    if len(states) < 30:
+        return False, "采样帧数不足。"
+    if _has_stop_event(others):
+        return False, "堵转期间触发保护停机，说明限流没起作用，先回去做 5.2。"
+    vals = [s.ipeak for s in states]
+    mean, _std, lo, hi = _stats(vals)
+    ok = 2.0 <= lo and hi <= 4.5
+    return ok, (f"6 秒内相电流 最小 {lo:.2f} / 平均 {mean:.2f} / 最大 {hi:.2f} A。"
+                "判据：全程保持在 2.0~4.5A（说明负载变了电流没变）。")
+
+
+def t_torque_reverse(m: MotorController) -> Result:
+    m.zero()
+    time.sleep(0.8)
+    m.set_torque(-3.0)
+    m.set_rate(20)
+    states, others = m.collect(2.5)
+    m.stop()
+    if len(states) < 15:
+        return False, "采样帧数不足。"
+    if _has_stop_event(others):
+        return False, "反向运行触发保护停机。"
+    steady = _stats([s.ipeak for s in _tail(states, 500)])[0]
+    dp = states[-1].pos - states[0].pos
+    ok = 2.4 <= steady <= 3.9 and dp < 0
+    return ok, (f"反向稳态电流 {steady:.2f}A，位置变化 {dp:+d} count。"
+                "判据：电流 2.4~3.9A 且位置减少。")
+
+
+def t_pos_one_rev(m: MotorController) -> Result:
+    m.zero()
+    time.sleep(0.8)
+    m.move_revs(1)
+    st = m.wait_settle(timeout=12.0, quiet=0.4, rpm_eps=8.0)
+    m.stop()
+    if st is None:
+        return False, "12 秒内没有停稳（可能在一直转，或位置保护已经停机）。"
+    err = st.pos - COUNTS_PER_REV
+    ok = abs(err) <= 3
+    return ok, f"目标 {COUNTS_PER_REV} count（电机轴 1 圈），实际 {st.pos}，误差 {err:+d}（判据 ±3）。"
+
+
+def t_pos_repeat(m: MotorController) -> Result:
+    m.zero()
+    time.sleep(0.8)
+    trace: List[int] = []
+    for i in range(3):
+        m.move_revs(1)
+        st = m.wait_settle(timeout=10.0, quiet=0.4, rpm_eps=8.0)
+        if st is None:
+            return False, f"第 {i + 1} 次正转没有停稳。"
+        trace.append(st.pos)
+        m.move_revs(-1)
+        st = m.wait_settle(timeout=10.0, quiet=0.4, rpm_eps=8.0)
+        if st is None:
+            return False, f"第 {i + 1} 次回程没有停稳。"
+        trace.append(st.pos)
+    m.stop()
+    worst = max(abs(x) for x in trace[1::2]) if len(trace) >= 2 else 999
+    ok = worst <= 6
+    return ok, (f"往复轨迹 {trace}（奇数位是每次回到原点的位置）。"
+                f"最大回零偏差 {worst} count，判据 ≤6。")
+
+
+def t_pos_runaway(m: MotorController) -> Result:
+    m.zero()
+    time.sleep(0.5)
+    m.move_revs(3)                      # 目标 72 count
+    stopped = False
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        for line in m.poll_lines(0.1):
+            if line.startswith("$E,9,"):
+                stopped = True
+                break
+        if stopped:
+            break
+    m.stop()
+    if stopped:
+        return True, "6 秒内收到停机事件，跑飞保护生效。"
+    return False, "6 秒内没有停机。要么轴没被堵住（电机真转过去了），要么保护没触发。"
+
+
+AUTO_TESTS: Dict[str, Callable[[MotorController], Result]] = {
+    "t_link": t_link,
+    "t_info": t_info,
+    "t_rate": t_rate,
+    "t_vbus": t_vbus,
+    "t_temp": t_temp,
+    "t_ibus_zero": t_ibus_zero,
+    "t_iphase_zero": t_iphase_zero,
+    "t_vdda": t_vdda,
+    "t_hall_state": t_hall_state,
+    "t_hall_turn": t_hall_turn,
+    "t_openloop": t_openloop,
+    "t_current_shape": t_current_shape,
+    "t_bus_consistency": t_bus_consistency,
+    "t_speed_steady": t_speed_steady,
+    "t_speed_track": t_speed_track,
+    "t_torque_zero": t_torque_zero,
+    "t_torque_step": t_torque_step,
+    "t_torque_hold": t_torque_hold,
+    "t_torque_reverse": t_torque_reverse,
+    "t_pos_one_rev": t_pos_one_rev,
+    "t_pos_repeat": t_pos_repeat,
+    "t_pos_runaway": t_pos_runaway,
+}
+
+
+# ============================================================================
+#                              状态持久化
+# ============================================================================
+
+STATUS_UNTESTED = "未测"
+STATUS_PASS = "通过"
+STATUS_FAIL = "失败"
+STATUS_SKIP = "跳过"
+
+
+def load_results(path: str) -> Dict[str, Dict[str, str]]:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:                   # noqa: BLE001
+        return {}
+
+
+def save_results(path: str, results: Dict[str, Dict[str, str]]) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(results, f, ensure_ascii=False, indent=2)
+
+
+# ============================================================================
+#                              导出 Markdown
+# ============================================================================
+
+PREAMBLE = """\
+## 怎么用
+
+**方式一：调试向导（推荐）**
+
+```bash
+cd host
+pip3 install pyserial            # Ubuntu 还要 sudo apt install python3-tk
+python3 motor_debug.py
+```
+
+左边是步骤树，选一步 → 右边看说明 → 点『执行本步』。
+自动步骤会自己采集、自己判定、把结论写进“上次结果”；人工步骤观察后点『标记通过/失败』。
+状态存在 `host/debug_results.json`，随时可以『导出报告』。
+
+**方式二：手动（串口助手 / motor_gui.py）**
+
+照着每一步的【操作】发对应命令，用【判据】自己判断。命令速查见
+`firmware_drv8353/README.md` 的协议表。
+
+## 调试顺序（不要跳）
+
+1. **0 通信** —— 不通后面全白搭。
+2. **1 电源与模拟量** —— 先把“仪表”校准，否则后面看到的数都不可信。
+3. **2 霍尔** —— 换相的依据，错一个状态就会反转/抖动。
+4. **3 六步换相** —— 功率级与相序。**3.2 是电流环的地基**，不过不要往下做。
+5. **4 速度环 → 5 力矩环 → 6 位置环** —— 由外到内逐层闭合。
+
+## 三条原则
+
+1. **一次只改一个变量**。改完重跑对应步骤，别凭感觉。
+2. **过流/过温保护不许绕过**。宁可判失败，也不要“先跑起来再说”。
+3. **失败先看 hint**。每一步的“不通过怎么办”都写了最可能的两个原因和下一步查什么。
+
+## 上机前的前置条件
+
+| 项 | 要求 |
+|---|---|
+| 电机 | 架空固定，轴上不装减速箱、不接负载，人手能碰到转轴 |
+| 功率板 | 24V（台架可用 12.6V 电池，但 `VBUS_MIN_V` 要相应改） |
+| 限流 | 首次上电建议限流 1~2A；没有限流电源就串 5~10A 保险丝 |
+| 开发板 | DC 6~16V 或 USB 供电，调试口走 USART3 外接 USB-TTL |
+| 其它 | 不插 TFTLCD / OLED / CAMERA / NRF24L01 |
+
+"""
+
+
+def export_markdown(path: str, results: Optional[Dict[str, Dict[str, str]]] = None,
+                    title: str = "待调试计划") -> None:
+    results = results or {}
+    lines: List[str] = []
+    lines.append(f"# {title}")
+    lines.append("")
+    lines.append("> 本文件由 `host/debug_plan.py` 自动生成，步骤与调试向导完全一致。")
+    lines.append(f"> 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append("")
+
+    # 统计
+    total = len(PLAN)
+    done = sum(1 for s in PLAN if results.get(s.sid, {}).get("status") == STATUS_PASS)
+    failed = sum(1 for s in PLAN if results.get(s.sid, {}).get("status") == STATUS_FAIL)
+    lines.append(f"进度：通过 **{done}** / 失败 **{failed}** / 共 **{total}** 步")
+    lines.append("")
+    lines.append("| 步骤 | 状态 | 标题 |")
+    lines.append("|---|---|---|")
+    for s in PLAN:
+        st = results.get(s.sid, {}).get("status", STATUS_UNTESTED)
+        lines.append(f"| {s.sid} | {st} | {s.title} |")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append(PREAMBLE)
+    lines.append("---")
+    lines.append("")
+
+    group = None
+    for s in PLAN:
+        if s.group != group:
+            group = s.group
+            lines.append(f"## {group}")
+            lines.append("")
+        st = results.get(s.sid, {}).get("status", STATUS_UNTESTED)
+        lines.append(f"### {s.sid} {s.title}　`{st}`")
+        lines.append("")
+        lines.append(f"- **目的**：{s.purpose}")
+        lines.append(f"- **操作**：{s.how}")
+        lines.append(f"- **判据**：{s.expect}")
+        if s.safety:
+            lines.append(f"- **安全**：{s.safety}")
+        lines.append(f"- **不通过怎么办**：{s.hint}")
+        if s.auto:
+            lines.append("- **自动测试**：有（向导里点『执行本步』即可）")
+        else:
+            lines.append("- **自动测试**：无（人工判断后点『标记通过/失败』）")
+        detail = results.get(s.sid, {}).get("detail")
+        if detail:
+            lines.append(f"- **上次结果**：{detail}")
+        lines.append("")
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="待调试计划工具")
+    ap.add_argument("--export-plan", metavar="PATH", help="把计划导出成 Markdown")
+    ap.add_argument("--results", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                     "debug_results.json"))
+    args = ap.parse_args()
+
+    if args.export_plan:
+        export_markdown(args.export_plan, load_results(args.results))
+        print(f"已导出：{args.export_plan}")
+    else:
+        print(f"共 {len(PLAN)} 步，其中 "
+              f"{sum(1 for s in PLAN if s.auto)} 步可自动判定。")
+        for s in PLAN:
+            print(f"  {s.sid:>4s} [{('自动' if s.auto else '人工')}] {s.group} / {s.title}")

@@ -35,6 +35,7 @@ typedef enum {
     CMD_QUERY,      /* ?         立即回一帧状态 */
     CMD_STOP,       /* X         停机 */
     CMD_DIAG,       /* D         打印一次瞬时采样（诊断采样链路） */
+    CMD_INFO,       /* I         固件信息（版本 / VDDA / 极对数 / 编译时间） */
     CMD_KP,         /* A <kp*1000> 电流环 Kp 在线整定 */
     CMD_KI,         /* B <ki*1e6>  电流环 Ki 在线整定 */
     CMD_BAD
@@ -64,16 +65,20 @@ proto_cmd_t PROTO_Poll(void);
  *   mode    模式号
  *   pos     位置计数
  *   rpm10   转速 x10
- *   ia/ib/ic 相电流 mA
+ *   ia/ib/ic 相电流 mA（瞬时值）
  *   ibus    母线电流 mA
  *   vbus    母线电压 10mV
  *   temp10  温度 x10
  *   duty    占空比 x1000
- *   flags   故障位 */
+ *   flags   故障位
+ *   hall    霍尔原始 3bit（(HA<<2)|(HB<<1)|HC），上位机靠它判霍尔是否正常 */
 void        PROTO_Telemetry(uint32_t ms, uint8_t mode, int32_t pos, int32_t rpm10,
                             int32_t ia, int32_t ib, int32_t ic, int32_t ibus,
                             int32_t vbus, int32_t temp10, uint16_t duty,
-                            uint16_t flags);
+                            uint16_t flags, uint8_t hall);
+
+/* 固件信息帧：$I,<版本>,<VDDA mV>,<极对数>,<编译日期>,<编译时间> */
+void        PROTO_Info(const char *ver, int32_t vdda_mv, uint8_t pole_pairs);
 
 /* 事件/应答行：$E,<code>,<文字> */
 void        PROTO_Event(uint16_t code, const char *msg);

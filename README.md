@@ -27,11 +27,17 @@
 │   ├── Drivers/               # STM32Cube HAL V1.28.3（含 ADC / TIM / UART）
 │   ├── MDK-ARM/DRV8353.uvprojx  ← 打开这个
 │   └── README.md              ← 接线 / 协议 / 控制体系 / FOC 路线（先读这个）
-└── host/                      # 上位机（Windows / Ubuntu 20.04 通用）
-    ├── motor_gui.py           # 图形界面：状态监控 + 指令下发 + 曲线 + CSV
-    ├── motor_cli.py           # 命令行版（SSH / 脚本）
-    ├── motor_api.py           # 驱动库，导航层 / ROS 节点直接 import
-    └── README.md
+├── host/                      # 上位机（Windows / Ubuntu 20.04 通用）
+│   ├── motor_debug.py         # ★ 调试向导：26 步逐条执行 + 自动判据 + 导出报告
+│   ├── debug_plan.py          # 调试计划的数据与判据（也是文档生成器）
+│   ├── motor_gui.py           # 手动控制面板：监控 + 指令 + 曲线 + CSV
+│   ├── motor_cli.py           # 命令行版（SSH / 脚本）
+│   ├── motor_api.py           # 驱动库，导航层 / ROS 节点直接 import
+│   ├── selftest.py            # 离线自检（协议解析 / 计划 / 报告）
+│   ├── fake_motor.py          # 串口模拟器，无硬件跑完 20 项自动测试
+│   └── README.md
+└── docs/
+    └── 待调试计划.md           # 26 步调试清单（由 debug_plan.py 生成）
 ```
 
 ## 快速开始
@@ -41,6 +47,7 @@ git clone https://github.com/yan999777888/bldc_foc.git
 ```
 
 1. 用 Keil 打开 `firmware_drv8353/MDK-ARM/DRV8353.uvprojx`，直接 Build（F7）。
+   首次上机请先看 [`docs/待调试计划.md`](docs/待调试计划.md)，按里面的顺序一层层验，别跳步。
 2. **接线前先读** [`firmware_drv8353/README.md`](firmware_drv8353/README.md) 第二节的 P2 引脚表。
 3. 上电前确认这几点：
    - **探索者用 DC 头 6~16V（推荐 9V/12V）或 USB 供电**，功率板 24V 单独接，两套电源不要混
@@ -49,6 +56,15 @@ git clone https://github.com/yan999777888/bldc_foc.git
    - 不用板载音频播放和以太网 MDC（PC3/PC1 被借作母线电压和 NTC 采样）
 4. 调试串口走 **USART3（PB10/PB11，115200-8-N-1）**，不用板载 CH340：PA9/PA10 在板上经 P6 并到 CH340 的 TXD，
    再挂 USB-TTL 就是两个输出顶同一个网络，所以调试口固定在 USART3。
+5. 接好线后跑调试向导：
+
+   ```bash
+   cd host
+   pip3 install pyserial          # Ubuntu: sudo apt install python3-tk
+   python3 motor_debug.py
+   ```
+
+   从 `0.1 串口连通` 开始，一步一步点『执行本步』。
 
 ## 引脚分配（摘要）
 
@@ -123,6 +139,7 @@ git clone https://github.com/yan999777888/bldc_foc.git
 - [x] 位置环（级联 P → 速度 PI，带跑飞保护）
 - [x] 力矩环（20kHz，PWM 同步瞬时电流反馈）
 - [x] 文本协议 + 上位机 + 可复用驱动库
+- [x] 调试计划与向导工具（26 步，22 步自动判据）
 - [ ] FOC：Clarke/Park + 电角度插值
 - [ ] FOC：dq 电流环 + SVPWM（TIM1 改中心对齐）
 

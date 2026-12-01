@@ -224,14 +224,19 @@ USB-TTL 接好 USART3，打开串口（115200），应看到启动横幅和自�
 | `A<kp×1000>` | 电流环 Kp 在线整定 | `A40` = 0.04 |
 | `B<ki×1e6>` | 电流环 Ki 在线整定 | `B600` = 0.0006 |
 | `D` | 打印一次瞬时采样（诊断采样链路） | |
+| `I` | 固件信息（版本 / VDDA / 极对数 / 编译时间） | |
 | `?` | 立即回一帧 | |
 
 **上行遥测**（定点整数，避免 MicroLIB 浮点 printf 的 10ms 开销）
 
 ```
-$T,<ms>,<mode>,<pos>,<rpm×10>,<ia_mA>,<ib_mA>,<ic_mA>,<ibus_mA>,<vbus_10mV>,<temp×10>,<duty×1000>,<flags>
-$E,<code>,<msg>
+$T,<ms>,<mode>,<pos>,<rpm×10>,<ia_mA>,<ib_mA>,<ic_mA>,<ibus_mA>,<vbus_10mV>,<temp×10>,<duty×1000>,<flags>,<hall>
+$I,<版本>,<VDDA_mV>,<极对数>,<编译日期>,<编译时间>
+$E,<code>,<msg>          code=9 表示停机
 ```
+
+`hall` 是霍尔原始 3bit：`(HA<<2)|(HB<<1)|HC`，000/111 为非法。
+上位机靠它判断“霍尔到底有没有信号”，比看中文 printf 可靠。
 
 `flags`：0x01 FAULT / 0x02 欠压 / 0x04 过压 / 0x08 过流 / 0x10 过温 / 0x20 堵转 / 0x40 霍尔异常。
 
@@ -239,11 +244,14 @@ $E,<code>,<msg>
 > 六步换相下每相电流在一个电周期内的平均值是 0，用 50ms 低通会把它抹成接近 0。
 > 所以上报的是 PWM 周期末采到的瞬时电流——数值更大、也会随换相轮转，这是正常的。
 
+**调试计划**见 [`../docs/待调试计划.md`](../docs/待调试计划.md)（26 步，22 步可自动判定）。
+
 **上位机**在 `host/` 目录：
 
 ```bash
 pip3 install pyserial
-python3 host/motor_gui.py                 # 图形界面（Windows / Ubuntu 20.04）
+python3 host/motor_gui.py                 # 手动控制面板
+python3 host/motor_debug.py               # 调试向导（按计划逐条执行并自动判据）
 python3 host/motor_cli.py /dev/ttyUSB0    # 命令行版
 ```
 

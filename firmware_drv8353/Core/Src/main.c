@@ -99,6 +99,7 @@ static float     s_pos_int      = 0.0f; /* 位置环速度积分 */
 static int8_t    s_pos_dir      = 1;    /* 位置模式当前方向 */
 static int32_t   s_pos_best     = 0x7FFFFFFF; /* 位置模式见过的最小误差 */
 static uint32_t  s_pos_ok_ms    = 0;    /* 上次刷新最小误差的时刻 */
+static uint8_t   s_pos_braking  = 0;    /* 1 = 到位刹车中，暂停换相 */
 
 /* 按键 */
 typedef struct {
@@ -247,7 +248,10 @@ int main(void)
 
 void Hall_OnEdge(uint8_t raw)
 {
-    if (g_mode == MODE_HALL || g_mode == MODE_POS) {
+    if (g_mode == MODE_HALL) {
+        DRV_ApplyHall(raw);
+    } else if (g_mode == MODE_POS && !s_pos_braking) {
+        /* 到位刹车期间不能用换相覆盖刹车状态 */
         DRV_ApplyHall(raw);
     }
 }
@@ -266,7 +270,12 @@ static void task_position(void)
     int32_t aperr = (perr >= 0) ? perr : -perr;
 
     float rpm_u = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
-    float vmeas = (float)Hall_GetDir() * rpm_u;
+    float vmeas = (float)Hall_GetDir() * rpm_u;      /* 带符号，仅用于显示/死区判断 */
+
+    /* 关键：占空比永远是正数，方向靠 DRV_SetDirection 的镜像实现。
+     * 所以速度环必须在"沿当前方向"的坐标里算，否则反转时误差为负、
+     * PI 输出被钳到 0，电机纹丝不动（实测就是这样）。 */
+    float v_along = vmeas * (float)s_pos_dir;
 
     /* 安全：3 秒内位置误差没有变小，说明方向反了 / 堵转 / 推不动，
      * 继续推会一路跑飞，直接停机 */
@@ -279,14 +288,22 @@ static void task_position(void)
         return;
     }
 
-    /* 到位：误差进死区、转速也降下来了 -> 断电滑行 */
-    if (aperr <= POS_DEADBAND && fabsf(vmeas) < 30.0f) {
+    /* 到位：误差进死区 -> 先刹车再断电。
+     * 只靠滑行的话每次停的位置都不一样（惯量小也会漂），
+     * 短接绕组能把转速迅速压到 0，重复性明显好。 */
+    if (aperr <= POS_DEADBAND) {
         s_pos_int     = 0.0f;
         s_duty        = 0.0f;
         s_duty_target = 0.0f;
-        DRV_SetDuty(0.0f);
+        s_pos_braking = 1;
+        if (fabsf(vmeas) > 15.0f) {
+            DRV_Brake();
+        } else {
+            DRV_Coast();
+        }
         return;
     }
+    s_pos_braking = 0;          /* 离开死区，恢复正常换相 */
 
     float vcmd = POS_KP * (float)perr;
     if (vcmd >  POS_VMAX) vcmd =  POS_VMAX;
@@ -309,7 +326,8 @@ static void task_position(void)
         s_pos_int = 0.0f;
     }
 
-    float verr = vcmd - vmeas;
+    float vcmd_along = fabsf(vcmd);          /* 方向已定，这里只关心大小 */
+    float verr = vcmd_along - v_along;
     s_pos_int += POS_KI_V * verr;
     if (s_pos_int < 0.0f)         s_pos_int = 0.0f;
     if (s_pos_int > POS_DUTY_MAX) s_pos_int = POS_DUTY_MAX;
@@ -482,6 +500,7 @@ static void motor_start(mode_e m)
         s_pos_int  = 0.0f;
         s_pos_best = (perr0 >= 0) ? perr0 : -perr0;
         s_pos_ok_ms = HAL_GetTick();
+        s_pos_braking = 0;
     }
 
     if (m == MODE_OPENLOOP) {

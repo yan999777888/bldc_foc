@@ -55,6 +55,12 @@
 #define OL_ELEC_HZ_END          15.0f   /* 开环最高电频率 */
 #define OL_ELEC_HZ_STEP         0.5f    /* 每 500ms 加多少 */
 
+/* 速度环（仅霍尔闭环模式）。先给保守值，实测再调。 */
+#define SPEED_TARGET_RPM        300.0f  /* 目标转速 */
+#define SPEED_KP                0.0008f /* 每 rpm 误差给多少占空比 */
+#define SPEED_KI                0.00003f/* 积分，1kHz 调用 */
+#define SPEED_DUTY_MAX          0.35f   /* 占空比上限，防止堵转时硬顶 */
+
 /* ==========================================================================
  *                              内部变量
  * ========================================================================== */
@@ -74,6 +80,7 @@ static uint32_t s_ol_next_us  = 0;
 static uint32_t s_ramp_tick   = 0;
 static drv_sample_t s_smp;
 static uint8_t   s_clk_fallback = 0;    /* 1 = HSE 起振失败，已降级到 HSI */
+static float     s_spd_int      = 0.0f; /* 速度环积分项 */
 
 /* 按键 */
 typedef struct {
@@ -254,8 +261,26 @@ static void task_1ms(void)
         return;
     }
 
-    /* ---- 占空比软起动 ---- */
-    if (s_duty < s_duty_target) {
+    /* ---- 霍尔闭环：速度环（PI）----
+     * 之前闭环是固定 15% 占空比，电机只会停在"电磁转矩 = 负载转矩"的平衡点，
+     * 不会自己往上加速。转速要能攀升必须靠闭环调节占空比。 */
+    if (g_mode == MODE_HALL) {
+        float rpm = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
+        float err = SPEED_TARGET_RPM - rpm;
+
+        s_spd_int += SPEED_KI * err;
+        if (s_spd_int < 0.0f)          s_spd_int = 0.0f;
+        if (s_spd_int > SPEED_DUTY_MAX) s_spd_int = SPEED_DUTY_MAX;
+
+        float d = s_spd_int + SPEED_KP * err;
+        if (d < 0.0f)           d = 0.0f;
+        if (d > SPEED_DUTY_MAX) d = SPEED_DUTY_MAX;
+
+        s_duty_target = d;
+        s_duty        = d;          /* 速度环直接输出，不再走缓升 */
+        DRV_SetDuty(s_duty);
+    } else if (s_duty < s_duty_target) {
+        /* ---- 开环：维持原来的软起动 ---- */
         s_duty += DUTY_RAMP_PER_MS;
         if (s_duty > s_duty_target) s_duty = s_duty_target;
         DRV_SetDuty(s_duty);
@@ -311,6 +336,7 @@ static void motor_start(mode_e m)
     s_duty_target = (m == MODE_HALL) ? DUTY_TARGET_HALL : DUTY_TARGET_OL;
     s_elec_hz     = OL_ELEC_HZ_START;
     s_ramp_tick   = HAL_GetTick();
+    s_spd_int     = 0.0f;
     Hall_Reset();
 
     DRV_Enable();

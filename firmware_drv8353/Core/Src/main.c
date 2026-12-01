@@ -342,7 +342,14 @@ static void task_position(void)
         }
         return;
     }
-    s_pos_braking = 0;          /* 离开死区，恢复正常换相 */
+    if (s_pos_braking) {
+        /* 从刹车态回到正常驱动：必须按当前霍尔重新通电。
+         * 刹车时三相下桥全通、三个 CCR 都被写成 0，只改占空比的话
+         * 会变成"两相常通低边 + 一相 PWM"的错误组合；而且转子静止时
+         * 没有霍尔边沿，DRV_ApplyHall 也不会被调用，会一直卡在刹车态。 */
+        s_pos_braking = 0;
+        DRV_ApplyHall(Hall_ReadRaw());
+    }
 
     float vcmd = POS_KP * (float)perr;
     if (vcmd >  POS_VMAX) vcmd =  POS_VMAX;

@@ -38,6 +38,7 @@ git clone https://github.com/yan999777888/bldc_foc.git
 1. 用 Keil 打开 `firmware_drv8353/MDK-ARM/DRV8353.uvprojx`，直接 Build（F7）。
 2. **接线前先读** [`firmware_drv8353/README.md`](firmware_drv8353/README.md) 第二节的 P2 引脚表。
 3. 上电前确认这几点：
+   - **探索者用 DC 头 6~16V（推荐 9V/12V）或 USB 供电**，功率板 24V 单独接，两套电源不要混
    - 调试口用**外部 USB-TTL**接 USART3：P10 跳线打到 ATK-MODULE 侧，USB-TTL 的 RXD 接 ATK-MODULE 的 TXD、TXD 接 RXD
    - **不插** TFTLCD（PE8~PE13 是 FSMC 数据线）、OLED/CAMERA、NRF24L01
    - 不用板载音频播放和以太网 MDC（PC3/PC1 被借作母线电压和 NTC 采样）

@@ -33,7 +33,9 @@
 /* ★电机极对数：断电手转一圈，数霍尔完整循环几次（100->110->...->101->100） */
 #define MOTOR_POLE_PAIRS        7u
 
-#define VBUS_MIN_V              18.0f   /* 24V 系统，欠压保护 */
+/* 欠压阈值：台架现在用 12.6V 电池（3S），先按 10V 设；
+ * 换 6S/24V 电池组时改回 18.0f，否则 12.6V 电池会被判欠压、拒绝启动。 */
+#define VBUS_MIN_V              10.0f
 #define VBUS_MAX_V              30.0f   /* 过压保护（板子能到 60V，按电池组设） */
 #define IBUS_MAX_A              22.0f   /* 板子标称 26A，留余量 */
 #define TEMP_MAX_C              85.0f
@@ -164,10 +166,12 @@ int main(void)
         }
     }
 
-    /* 停机状态下标定三相电流零点（理论 1.65V 附近） */
+    /* 停机状态下预标定三相电流零点。
+     * 注意：此时 DRV_EN 还是低，驱动器在 sleep，电流放大器没开，
+     * 这次标定只能算"粗值"，真正可用的零点在 motor_start() 使能后重标。 */
     ADC_CalibrateOffset(64);
     ADC_GetSample(&s_smp);
-    printf("[标定] 零点已写入: IA=%.3fA IB=%.3fA IC=%.3fA (应为 0 附近)\r\n",
+    printf("[标定] 预标零点（驱动器未使能，仅供参考）: IA=%.3fA IB=%.3fA IC=%.3fA\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
 
     printf("\r\n操作说明：\r\n");
@@ -298,6 +302,15 @@ static void motor_start(mode_e m)
         printf("[启动失败] 使能后 FAULT 仍为低, 已自动断电\r\n");
         return;
     }
+
+    /* 关键：DRV8353 在 ENABLE=0 时处于 sleep，三路电流放大器是关断的，
+     * 输出不是 1.65V 中点而是 0V。上电时那次标定等于把 0V 当成零点，
+     * 一旦使能驱动器，中点跳到 1.65V，三相就会凭空读出 +165A。
+     * 所以必须在"已使能 + 占空比 0 + 电机静止"这个真实的零电流状态下重标一次。 */
+    ADC_CalibrateOffset(32);
+    ADC_GetSample(&s_smp);
+    printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA\r\n",
+           s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
 
     if (m == MODE_OPENLOOP) {
         s_ol_step    = 0u;

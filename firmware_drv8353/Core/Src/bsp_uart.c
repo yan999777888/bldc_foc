@@ -2,7 +2,9 @@
   ******************************************************************************
   * @file    bsp_uart.c
   * @brief   调试串口 + printf 重定向
-  * @note    USART1(PA9/PA10) 经板上 P6 跳线帽直连 CH340，一根 USB 线即可。
+  * @note    USART3(PB10/PB11)，配外部 USB-TTL 模块使用：
+  *          P10 跳线打到 ATK-MODULE 侧，USB-TTL 的 RXD 接 ATK-MODULE 的 TXD，
+  *          TXD 接 RXD。飞线到排针的话先拔 P10。
   *          printf 是阻塞发送，115200 下一行 100 字符约 9ms，
   *          只适合 1Hz 级别的打印，不要放进高速控制环里。
   ******************************************************************************
@@ -43,18 +45,18 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
 
     GPIO_InitTypeDef gpio = {0};
     DBG_UART_CLK_ENABLE();
-    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
 
-    /* USART1: PA9=TX, PA10=RX, AF7 */
-    gpio.Pin       = GPIO_PIN_9 | GPIO_PIN_10;
+    /* USART3: PB10=TX, PB11=RX, AF7 */
+    gpio.Pin       = GPIO_PIN_10 | GPIO_PIN_11;
     gpio.Mode      = GPIO_MODE_AF_PP;
     gpio.Pull      = GPIO_PULLUP;
     gpio.Speed     = GPIO_SPEED_FREQ_HIGH;
-    gpio.Alternate = GPIO_AF7_USART1;
-    HAL_GPIO_Init(GPIOA, &gpio);
+    gpio.Alternate = GPIO_AF7_USART3;
+    HAL_GPIO_Init(GPIOB, &gpio);
 }
 
-/* printf 重定向到 USART1（配合 Keil 的 Use MicroLIB） */
+/* printf 重定向到 USART3（配合 Keil 的 Use MicroLIB） */
 int fputc(int ch, FILE *f)
 {
     (void)f;

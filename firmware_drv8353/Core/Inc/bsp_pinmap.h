@@ -110,12 +110,16 @@
 #define ADC_CH_NUM             6
 
 /* ==========================================================================
- * 4. 调试串口 USART1：PA9=TX / PA10=RX，板上 CH340 直连 USB_232 口
- *    P6 跳线帽必须"插上"（默认状态），一根 USB 线同时供电和看串口。
+ * 4. 调试串口 USART3：PB10=TX / PB11=RX，配外接 USB-TTL 模块
+ *    P10 跳线打到 ATK-MODULE 侧（出厂默认），USB-TTL 的 RXD 接 ATK-MODULE 的 TXD、
+ *    TXD 接 RXD 即可；若直接飞线到排针，先拔掉 P10，PB10/PB11 变成完全独立。
+ *
+ *    为什么不用 USART1(PA9/PA10)：这两个脚在板上经 P6 并到 CH340 的 TXD 上，
+ *    再挂一个 USB-TTL 就是两个输出顶同一个网络，所以调试口固定在 USART3。
  * ========================================================================== */
-#define DBG_UART               USART1
-#define DBG_UART_IRQn          USART1_IRQn
-#define DBG_UART_CLK_ENABLE()  __HAL_RCC_USART1_CLK_ENABLE()
+#define DBG_UART               USART3
+#define DBG_UART_IRQn          USART3_IRQn
+#define DBG_UART_CLK_ENABLE()  __HAL_RCC_USART3_CLK_ENABLE()
 
 /* ==========================================================================
  * 5. 板上按键与 LED，直接用于起停和状态指示

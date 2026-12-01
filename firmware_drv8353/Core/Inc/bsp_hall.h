@@ -29,6 +29,10 @@ uint8_t            Hall_ReadRaw(void);
  * 与中断共用同一套状态机，电平没变时直接返回，不会重复计数。 */
 void               Hall_PollUpdate(void);
 
+/* 采样一次（由 TIM1 CC4 中断在 PWM 周期中点调用，20kHz）。
+ * 连续 3 次一致才认，用来滤掉 PWM 耦合过来的尖峰。 */
+void               Hall_Sample(void);
+
 /* 电频率 = 1 / (6 x 跳变间隔) */
 float              Hall_GetElecFreqHz(void);
 /* 机械转速 rpm = 60e6 / (period_us x 6 x 极对数) */

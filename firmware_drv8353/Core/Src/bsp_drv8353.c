@@ -182,6 +182,16 @@ void DRV_Init(void)
     s_duty = 0.0f;
     s_ccr  = 0;
     s_step = 0;
+
+    /* CC4 只用来定采样时刻，不接引脚：CCR4 放在周期中点，
+     * 此刻离开上一次开关边沿已经 25us（20kHz），振铃衰减完，
+     * 霍尔采到这里最干净。见 bsp_hall.c 的 Hall_Sample()。 */
+    TIM1->CCR4   = (TIM1->ARR + 1u) / 2u;
+    TIM1->CCMR2 |= TIM_CCMR2_OC4M_0 | TIM_CCMR2_OC4M_1;   /* PWM 模式 1，只产生事件 */
+    TIM1->DIER  |= TIM_DIER_CC4IE;
+    HAL_NVIC_SetPriority(TIM1_CC_IRQn, 1, 0);
+    HAL_NVIC_EnableIRQ(TIM1_CC_IRQn);
+
     DRV_TimerStart();
     DRV_Coast();
 }

@@ -15,6 +15,8 @@
 static volatile hall_info_t s_hall;
 static volatile uint32_t    s_last_change_ms;
 static volatile uint32_t    s_last_edge_us;     /* 上一次被接受的边沿时刻，用于消隐 */
+static volatile uint8_t     s_pend_raw;         /* 待确认的新电平 */
+static volatile uint8_t     s_pend_cnt;         /* 连续一致的次数 */
 static uint8_t              s_inited;
 
 /* 霍尔 3bit -> 换相步（与 bsp_drv8353.c 的 HALL2STEP 必须一致） */
@@ -34,10 +36,11 @@ void Hall_Init(void)
     GPIO_InitTypeDef gpio = {0};
 
     HALL_GPIO_CLK_ENABLE();
-    __HAL_RCC_SYSCFG_CLK_ENABLE();
 
-    gpio.Mode = GPIO_MODE_IT_RISING_FALLING;
-    gpio.Pull = GPIO_PULLUP;
+    /* 不用 EXTI：PWM 的 20kHz 开关噪声会直接把边沿中断打爆（实测每秒 2 万次）。
+     * 改成普通输入，由 TIM1 的 CC4 中断在 PWM 周期中点采样（见 Hall_Sample）。 */
+    gpio.Mode  = GPIO_MODE_INPUT;
+    gpio.Pull  = GPIO_PULLUP;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
 
     gpio.Pin = HALL_A_PIN;
@@ -56,10 +59,9 @@ void Hall_Init(void)
     s_hall.last_us   = TIME_Micros();
     s_hall.valid     = 0;
     s_last_change_ms = HAL_GetTick();
+    s_pend_raw = s_hall.raw;
+    s_pend_cnt = 0;
     s_inited = 1;
-
-    HAL_NVIC_SetPriority(EXTI9_5_IRQn, 2, 0);
-    HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 }
 
 uint8_t Hall_ReadRaw(void)
@@ -70,41 +72,21 @@ uint8_t Hall_ReadRaw(void)
     return (uint8_t)((a << 2) | (b << 1) | c);
 }
 
-/* ---------------- 边沿处理 ---------------- */
+/* ---------------- 采样与状态更新 ---------------- */
 
-/* 统一的状态更新：中断和轮询都走这里。
- * 先比较引脚电平，没变化就直接返回 -- 这样中断和 1ms 轮询同时调用也不会重复计数，
- * 而且 EXTI 万一没配好，轮询还能兜底换相。 */
-/* 抗干扰参数：
- * 实测 PWM 开到 20kHz 时，霍尔线上耦合出来的毛刺让边沿计数器每秒涨 2 万次
- * （rpm 显示 3 万转），说明干扰频率 = PWM 频率。
- *   HALL_CONFIRM_US：电平变化后 40us 再读一次，不一致就丢（挡单次尖峰）
- *   HALL_BLANK_US  ：两次有效边沿最小间隔。3000rpm、7 极对时边沿间隔约 476us，
- *                    取 120us 仍有 4 倍余量，不会误伤真实换相
- * 注意：连续 20kHz 干扰靠软件挡不干净，必须在硬件上加 RC（见 README）。 */
-#define HALL_CONFIRM_US   40u
-#define HALL_BLANK_US     120u
+/* 只在 PWM 周期中点调用（TIM1 CC4 中断，20kHz）。
+ *
+ * 为什么这么干：PWM 一开，霍尔线上会耦合出 20kHz 的尖峰，用 EXTI 抓边沿的话
+ * 每秒能收到 2 万个假边沿（实测）。改成固定时刻采样 + 连续 N 次一致才认，
+ * 尖峰活不过 150us 就被丢掉，而真实换相在 3000rpm 时能稳定 476us 以上。
+ *
+ * 采样点选在周期中点（CCR4 = ARR/2）：此时离上一次开关边沿已经过了 25us，
+ * 振铃基本衰减完，采到的电平最干净。 */
+#define HALL_CONFIRM_N   3u         /* 连续 3 次（约 150us）一致才认 */
+#define HALL_BLANK_US    120u       /* 两次有效边沿最小间隔 */
 
-static void hall_process(uint32_t now, uint8_t confirm)
+static void hall_apply(uint8_t raw, uint32_t now)
 {
-    uint8_t raw = Hall_ReadRaw();
-
-    if (raw == s_hall.raw && s_hall.valid) {
-        return;                     /* 电平没变，不是新边沿 */
-    }
-
-    if (confirm) {
-        /* 只在 1ms 轮询里做确认，避免中断里阻塞 40us */
-        TIME_DelayUs(HALL_CONFIRM_US);
-        if (Hall_ReadRaw() != raw) {
-            return;                 /* 读回来又变了，是毛刺 */
-        }
-    }
-
-    if ((uint32_t)(now - s_last_edge_us) < HALL_BLANK_US) {
-        return;                     /* 太密，判为干扰 */
-    }
-
     int8_t st = HALL2STEP[raw & 0x07u];
 
     if (st < 0) {
@@ -112,6 +94,10 @@ static void hall_process(uint32_t now, uint8_t confirm)
         s_hall.raw  = raw;
         s_hall.step = -1;
         return;
+    }
+
+    if ((uint32_t)(now - s_last_edge_us) < HALL_BLANK_US) {
+        return;                     /* 太密，判为干扰 */
     }
 
     uint32_t dt = now - s_hall.last_us;
@@ -142,34 +128,50 @@ static void hall_process(uint32_t now, uint8_t confirm)
         s_hall.period_us = (s_hall.period_us * 3u + dt) / 4u;
     }
 
-    s_hall.last_us    = now;
-    s_last_edge_us    = now;
-    s_hall.raw        = raw;
-    s_hall.step       = st;
+    s_hall.last_us   = now;
+    s_last_edge_us   = now;
+    s_hall.raw       = raw;
+    s_hall.step      = st;
     s_hall.edges++;
-    s_hall.valid      = 1;
-    s_last_change_ms  = HAL_GetTick();
+    s_hall.valid     = 1;
+    s_last_change_ms = HAL_GetTick();
 
     Hall_OnEdge(raw);
 }
 
-void Hall_PollUpdate(void)
+void Hall_Sample(void)
 {
     if (!s_inited) {
         return;
     }
-    hall_process(TIME_Micros(), 1u);    /* 轮询带确认 */
+
+    uint8_t raw = Hall_ReadRaw();
+
+    if (raw == s_hall.raw) {            /* 和当前状态一致，清掉待确认计数 */
+        s_pend_raw = raw;
+        s_pend_cnt = 0;
+        return;
+    }
+
+    if (raw != s_pend_raw) {            /* 又变了，重新开始确认 */
+        s_pend_raw = raw;
+        s_pend_cnt = 0;
+        return;
+    }
+
+    if (s_pend_cnt < 250u) {
+        s_pend_cnt++;
+    }
+    if (s_pend_cnt >= HALL_CONFIRM_N) {
+        s_pend_cnt = 0;
+        hall_apply(raw, TIME_Micros());
+    }
 }
 
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+/* 1ms 兜底：CC4 中断万一没起来，这里也能以 1kHz 采到（低速够用） */
+void Hall_PollUpdate(void)
 {
-    if (GPIO_Pin != HALL_A_PIN && GPIO_Pin != HALL_B_PIN && GPIO_Pin != HALL_C_PIN) {
-        return;
-    }
-    if (!s_inited) {
-        return;
-    }
-    hall_process(TIME_Micros(), 0u);    /* 中断里不做确认，保持快 */
+    Hall_Sample();
 }
 
 /* ---------------- 查询 ---------------- */

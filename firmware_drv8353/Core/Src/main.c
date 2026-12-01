@@ -131,18 +131,37 @@ int main(void)
            s_smp.raw[ADC_IDX_IOUTA], s_smp.raw[ADC_IDX_IOUTB], s_smp.raw[ADC_IDX_IOUTC],
            (Hall_ReadRaw() >> 2) & 1u, (Hall_ReadRaw() >> 1) & 1u, Hall_ReadRaw() & 1u);
 
-    if (DRV_IsFault()) {
-        printf("[自检] !! FAULT 为低，驱动芯片报故障，禁止启动 !!\r\n");
-        printf("       先查：母线极性、电压范围、电机相线是否短路\r\n");
+    /* 功率板没上电时，P2 上所有模拟量都是悬空的：
+     * 相电流会乱跳几十安、NTC 显示七八十度、IBUS 也有几安，全是假值。
+     * 先把前提点出来，否则很容易去追一个根本不存在的故障。 */
+    if (s_smp.vbus < 2.0f) {
+        printf("[自检] >> 功率板未上电（VBUS=%.2fV）：IBUS / NTC / 三相电流都是悬空读数，无意义\r\n",
+               s_smp.vbus);
+        printf("       >> FAULT 为低也正常：DRV8353 的 3.3V 没建立，nFAULT 被钳在低电平\r\n");
+        printf("       >> 先给功率板 VCC/PGND 接 24V（限流 0.5A），再回到这一步\r\n");
     } else {
-        printf("[自检] FAULT 正常（高电平）\r\n");
+        if (DRV_IsFault()) {
+            printf("[自检] !! FAULT 为低，驱动芯片在报故障，禁止启动 !!\r\n");
+            printf("       先查：母线极性、电压范围、电机相线是否短路\r\n");
+        } else {
+            printf("[自检] FAULT 正常（高电平）\r\n");
+        }
     }
 
-    if (s_smp.vbus < VBUS_MIN_V || s_smp.vbus > VBUS_MAX_V) {
-        printf("[自检] !! 母线电压 %.2fV 不在 %.0f~%.0fV, 检查电源或分压标定 !!\r\n",
-               s_smp.vbus, VBUS_MIN_V, VBUS_MAX_V);
-    } else {
-        printf("[自检] 母线电压正常\r\n");
+    uint8_t hall_raw = Hall_ReadRaw();
+    if (hall_raw == 0u || hall_raw == 7u) {
+        printf("[自检] !! 霍尔状态 %u%u%u 非法：霍尔没接 / 没供电 / 上拉缺失\r\n",
+               (hall_raw >> 2) & 1u, (hall_raw >> 1) & 1u, hall_raw & 1u);
+    }
+
+    /* VBUS 低于 2V 上面已判为"功率板未上电"，这里不重复报警 */
+    if (s_smp.vbus >= 2.0f) {
+        if (s_smp.vbus < VBUS_MIN_V || s_smp.vbus > VBUS_MAX_V) {
+            printf("[自检] !! 母线电压 %.2fV 不在 %.0f~%.0fV, 检查电源或分压标定 !!\r\n",
+                   s_smp.vbus, VBUS_MIN_V, VBUS_MAX_V);
+        } else {
+            printf("[自检] 母线电压正常\r\n");
+        }
     }
 
     /* 停机状态下标定三相电流零点（理论 1.65V 附近） */

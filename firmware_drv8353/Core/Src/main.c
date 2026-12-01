@@ -38,11 +38,18 @@
 #define VBUS_MIN_V              10.0f
 #define VBUS_MAX_V              30.0f   /* 过压保护（板子能到 60V，按电池组设） */
 #define IBUS_MAX_A              22.0f   /* 板子标称 26A，留余量 */
+#define IPHASE_MAX_A            20.0f   /* 单相电流上限，防堵转烧绕组 */
 #define TEMP_MAX_C              85.0f
 
-#define DUTY_TARGET_OL          0.20f   /* 开环演示占空比 */
-#define DUTY_TARGET_HALL        0.25f   /* 霍尔闭环演示占空比 */
+#define DUTY_TARGET_OL          0.08f   /* 开环演示占空比，见下方说明 */
+#define DUTY_TARGET_HALL        0.15f   /* 霍尔闭环演示占空比 */
 #define DUTY_RAMP_PER_MS        0.001f  /* 软起动：每毫秒加 0.001 */
+
+/* 为什么开环只给 8%：24V/3000rpm 的 500W 电机在 2Hz 时反电动势只有 0.14V，
+ * 占空比给多少，电压几乎全砸在绕组电阻上（约 0.35Ω）：
+ *   duty=20% -> 4.8V / 0.35Ω ≈ 13A，接近堵转电流，全部变成绕组发热
+ *   duty= 8% -> 1.9V / 0.35Ω ≈  5A，空载起转够用，也不至于烧
+ * 实际控制要靠霍尔闭环 + 限流，不能靠固定占空比硬顶。 */
 
 #define OL_ELEC_HZ_START        2.0f    /* 开环起始电频率 */
 #define OL_ELEC_HZ_END          15.0f   /* 开环最高电频率 */
@@ -233,6 +240,14 @@ static void task_1ms(void)
         if (s_smp.vbus < VBUS_MIN_V){ motor_stop("母线欠压");     return; }
         if (s_smp.ibus > IBUS_MAX_A){ motor_stop("母线过流");     return; }
         if (s_smp.temp_c > TEMP_MAX_C){ motor_stop("功率板过温"); return; }
+        /* 相电流单独限：开环固定占空比时堵转会持续十几安，
+         * 母线电流不超标但绕组在干烧，必须单独看 */
+        if (fabsf(s_smp.iout_a) > IPHASE_MAX_A ||
+            fabsf(s_smp.iout_b) > IPHASE_MAX_A ||
+            fabsf(s_smp.iout_c) > IPHASE_MAX_A) {
+            motor_stop("相电流过大(疑似堵转)");
+            return;
+        }
     }
 
     if (g_mode == MODE_STOP) {
@@ -299,7 +314,10 @@ static void motor_start(mode_e m)
     Hall_Reset();
 
     DRV_Enable();
-    TIME_DelayUs(20000);            /* 等 DRV8353HR 唤醒并稳定 */
+    /* 唤醒 + 电流放大器建立需要时间。原来只等 20ms 就标定，
+     * 实测标出来的零点还偏 0.7~1.8A（放大器输出还没稳到 1.65V 中点）。
+     * 放大到 100ms 再标。 */
+    TIME_DelayUs(100000);
 
     if (DRV_IsFault()) {
         DRV_Disable();

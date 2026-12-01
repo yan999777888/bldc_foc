@@ -4,10 +4,14 @@
   * @brief   功率板六路模拟量：三相相电流 / 母线电流 / 母线电压 / NTC
   *
   * 换算系数（来自说明书第 4 章与原理图）：
-  *   相电流  2mΩ x 5V/V   -> 10mV/A，零点 = VREF/2 ≈ 1.65V（需实测标定）
-  *   母线电流 2mΩ x 20V/V -> 40mV/A，单向
+  *   相电流  2mΩ x 5V/V   -> 10mV/A，零点 = VREF/2 ≈ 1.65V（驱动器使能后才成立）
+  *   母线电流 2mΩ x 20V/V -> 40mV/A，单向，0A 对应 0V
   *   母线电压 124k/4.7k    -> 1/27.38，90V 对应满量程 3.3V
   *   NTC      10k 上拉 + 10k/B3950
+  *
+  * 关于参考电压（说明书 4.2）：放大器以板上 VREF_3.3V 为参考，
+  * 而 MCU 的 ADC 以 VDDA 为参考。这里用内部 VREFINT 反推真实 VDDA，
+  * 不用名义值 3.3V，避免整体比例误差。
   ******************************************************************************
   */
 
@@ -24,8 +28,14 @@ static uint16_t s_adc_buf[ADC_CH_NUM];
 static float s_off[3] = {1.65f, 1.65f, 1.65f};
 static uint8_t s_offset_ok = 0;
 
-#define ADC_VREF_V      3.3f
-#define ADC_LSB_V       (ADC_VREF_V / 4095.0f)
+/* 母线电流放大器 INA180 是单向的，0A 对应 0V，但仍有几十毫伏失调，
+ * 上电静止时测一次当作零点减掉（实测会带来 0.3~0.6A 的虚读数） */
+static float s_off_bus = 0.0f;
+
+/* 真实 VDDA，由 VREFINT 反推；初始给名义值 */
+static float s_vdda = 3.3f;
+
+#define ADC_VREF_NOMINAL 3.3f
 #define R_SHUNT_OHM     0.002f
 #define GAIN_PHASE      5.0f
 #define GAIN_BUS        20.0f
@@ -33,9 +43,34 @@ static uint8_t s_offset_ok = 0;
 #define NTC_R25_OHM     10000.0f
 #define NTC_B           3950.0f
 
+/* VREFINT 出厂校准值：3.3V 供电、25℃ 时的 ADC 读数 */
+#define VREFINT_CAL_PTR    ((volatile uint16_t *)0x1FFF7A2AU)
+
 static inline float raw_to_v(uint16_t raw)
 {
-    return (float)raw * ADC_LSB_V;
+    return (float)raw * s_vdda / 4095.0f;
+}
+
+/* 用 VREFINT 反推真实 VDDA。
+ * 说明书 4.2 说放大器参考是板上 VREF_3.3V，而 ADC 参考是 VDDA，
+ * 两者不是同源；把 VDDA 测出来，换算电流时至少不会因为 3.3V 偏高偏低而整体偏。 */
+static void adc_measure_vdda(void)
+{
+    uint16_t cal = *VREFINT_CAL_PTR;
+    uint32_t sum = 0;
+
+    for (uint8_t i = 0; i < 8u; i++) {
+        sum += s_adc_buf[ADC_IDX_VREF];
+        HAL_Delay(2);
+    }
+
+    uint16_t raw = (uint16_t)(sum / 8u);
+    if (cal != 0u && cal != 0xFFFFu && raw > 100u) {
+        float v = ADC_VREF_NOMINAL * (float)cal / (float)raw;
+        if (v > 2.7f && v < 3.6f) {         /* 越界说明读错了，回退名义值 */
+            s_vdda = v;
+        }
+    }
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -71,9 +106,17 @@ void ADC_Init(void)
     ch.Channel = ADC1_CH_VBUS;  ch.Rank = 5; HAL_ADC_ConfigChannel(&hadc1, &ch);
     ch.Channel = ADC1_CH_NTC;   ch.Rank = 6; HAL_ADC_ConfigChannel(&hadc1, &ch);
 
+    /* 第 7 路：内部基准 VREFINT。手册要求采样时间 >= 10us，
+     * 这里 480 周期 @21MHz 约 23us，够。 */
+    ch.Channel = ADC_CHANNEL_VREFINT; ch.Rank = 7;
+    HAL_ADC_ConfigChannel(&hadc1, &ch);
+
     if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)s_adc_buf, ADC_CH_NUM) != HAL_OK) {
         Error_Handler();
     }
+
+    HAL_Delay(20);              /* 等第一轮扫描填满缓冲区 */
+    adc_measure_vdda();
 }
 
 /* ---------------- 零点标定 ---------------- */
@@ -82,16 +125,18 @@ void ADC_CalibrateOffset(uint16_t n)
 {
     if (n == 0u) return;
 
-    float sa = 0.0f, sb = 0.0f, sc = 0.0f;
+    float sa = 0.0f, sb = 0.0f, sc = 0.0f, sb_bus = 0.0f;
     for (uint16_t i = 0; i < n; i++) {
         sa += raw_to_v(s_adc_buf[ADC_IDX_IOUTA]);
         sb += raw_to_v(s_adc_buf[ADC_IDX_IOUTB]);
         sc += raw_to_v(s_adc_buf[ADC_IDX_IOUTC]);
+        sb_bus += raw_to_v(s_adc_buf[ADC_IDX_CBUS]);
         HAL_Delay(2);
     }
     s_off[0] = sa / (float)n;
     s_off[1] = sb / (float)n;
     s_off[2] = sc / (float)n;
+    s_off_bus = sb_bus / (float)n;
     s_offset_ok = 1;
 }
 
@@ -112,19 +157,27 @@ void ADC_GetSample(drv_sample_t *out)
     out->iout_b = (vb - s_off[1]) / (R_SHUNT_OHM * GAIN_PHASE);
     out->iout_c = (vc - s_off[2]) / (R_SHUNT_OHM * GAIN_PHASE);
 
-    out->ibus = raw_to_v(out->raw[ADC_IDX_CBUS]) / (R_SHUNT_OHM * GAIN_BUS);
+    float vbus_i = raw_to_v(out->raw[ADC_IDX_CBUS]) - s_off_bus;
+    if (vbus_i < 0.0f) vbus_i = 0.0f;          /* 单向采样，负值只可能是噪声 */
+    out->ibus = vbus_i / (R_SHUNT_OHM * GAIN_BUS);
+
     out->vbus = raw_to_v(out->raw[ADC_IDX_VBUS]) * VBUS_DIV_RATIO;
 
     float vn = raw_to_v(out->raw[ADC_IDX_NTC]);
-    if (vn <= 0.01f || vn >= (ADC_VREF_V - 0.01f)) {
+    if (vn <= 0.01f || vn >= (s_vdda - 0.01f)) {
         out->temp_c = -99.0f;                      /* 未接 NTC 或开路 */
     } else {
-        float r = NTC_R25_OHM * vn / (ADC_VREF_V - vn);
+        float r = NTC_R25_OHM * vn / (s_vdda - vn);
         float inv_t = (1.0f / 298.15f) + (logf(r / NTC_R25_OHM) / NTC_B);
         out->temp_c = (1.0f / inv_t) - 273.15f;
     }
 
     out->offset_ok = s_offset_ok;
+}
+
+float ADC_GetVdda(void)
+{
+    return s_vdda;
 }
 
 /* ---------------- HAL 回调 ---------------- */

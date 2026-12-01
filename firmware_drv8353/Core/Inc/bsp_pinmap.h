@@ -79,6 +79,12 @@
  *   代价是不能同时用板载音频播放和以太网 MDC 功能。
  *   绝不能用的：PC2（WM8978 ADCDAT，codec 会驱动）、PC0（MPU6050 INT 会驱动）、
  *   PC4/PC5（LAN8720 RXD，PHY 会驱动）。
+ *
+ * 第 7 路 VREFINT（内部通道，不占引脚）：
+ *   说明书 4.2 写明三路相电流放大器的参考电压是板上 VREF_3.3V（NCP51460），
+ *   而本工程 ADC 的参考是 MCU 的 VDDA（探索者板上 AMS1117 的输出），两者不是同一个源。
+ *   VREFINT 的出厂校准值是在 3.3V 供电下测的，用它反推真实 VDDA，
+ *   比直接写死 3.3V 准 1~2%，换算电流时不至于整体偏。
  * ========================================================================== */
 #define ADC_IOUTA_PORT         GPIOA
 #define ADC_IOUTA_PIN          GPIO_PIN_4
@@ -107,7 +113,8 @@
 #define ADC_IDX_CBUS           3
 #define ADC_IDX_VBUS           4
 #define ADC_IDX_NTC            5
-#define ADC_CH_NUM             6
+#define ADC_IDX_VREF           6       /* 内部 VREFINT，用来反推真实 VDDA */
+#define ADC_CH_NUM             7
 
 /* ==========================================================================
  * 4. 调试串口 USART3：PB10=TX / PB11=RX，配外接 USB-TTL 模块

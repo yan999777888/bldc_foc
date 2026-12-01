@@ -29,4 +29,7 @@ void  ADC_CalibrateOffset(uint16_t n);
 /* 取一份最新样本（内部读 DMA 缓冲并换算） */
 void  ADC_GetSample(drv_sample_t *out);
 
+/* 实测 VDDA（由内部 VREFINT 反推），用来核对 ADC 参考电压是否偏离名义 3.3V */
+float ADC_GetVdda(void);
+
 #endif /* __BSP_ADC_H */

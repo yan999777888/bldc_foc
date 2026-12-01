@@ -127,8 +127,8 @@ int main(void)
     HAL_Delay(100);      /* 等 ADC 缓冲稳定 */
 
     ADC_GetSample(&s_smp);
-    printf("[自检] VBUS=%.2fV IBUS=%.2fA NTC=%.1fC\r\n",
-           s_smp.vbus, s_smp.ibus, s_smp.temp_c);
+    printf("[自检] VBUS=%.2fV IBUS=%.2fA NTC=%.1fC  (实测 VDDA=%.3fV)\r\n",
+           s_smp.vbus, s_smp.ibus, s_smp.temp_c, ADC_GetVdda());
     printf("[自检] 三相电流原始码 %u/%u/%u, 霍尔=%u%u%u\r\n",
            s_smp.raw[ADC_IDX_IOUTA], s_smp.raw[ADC_IDX_IOUTB], s_smp.raw[ADC_IDX_IOUTC],
            (Hall_ReadRaw() >> 2) & 1u, (Hall_ReadRaw() >> 1) & 1u, Hall_ReadRaw() & 1u);

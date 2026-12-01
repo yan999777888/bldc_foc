@@ -21,6 +21,7 @@
 #include "main.h"
 #include "stm32f4xx_it.h"
 #include "bsp_hall.h"
+#include "bsp_uart.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 /* USER CODE END Includes */
@@ -212,6 +213,14 @@ void TIM1_CC_IRQHandler(void)
     TIM1->SR = ~TIM_SR_CC4IF;
     Hall_Sample();
   }
+}
+
+/**
+  * @brief  USART3 全局中断：接收命令用
+  */
+void USART3_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart_dbg);
 }
 
 /* USER CODE END 1 */

@@ -23,6 +23,7 @@ static volatile uint8_t s_rx_buf[UART_RX_SIZE];
 static volatile uint8_t s_rx_head = 0;
 static volatile uint8_t s_rx_tail = 0;
 static uint8_t s_rx_byte;
+static volatile uint32_t s_rx_last_ms;   /* 最后一个字节到达的时刻 */
 
 void UART_Init(void)
 {
@@ -51,6 +52,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     if (next != s_rx_tail) {            /* 满了就丢，不覆盖未读数据 */
         s_rx_buf[s_rx_head] = s_rx_byte;
         s_rx_head = next;
+        s_rx_last_ms = HAL_GetTick();
     }
     HAL_UART_Receive_IT(&huart_dbg, &s_rx_byte, 1);
 }
@@ -81,6 +83,14 @@ int UART_ReadLine(char *out, uint8_t maxlen)
             out[n++] = c;
         }
     }
+
+    /* 没有换行符也没关系：100ms 没再来字节就当一条命令结束。
+     * 这样串口助手不勾"发送新行"也能用。 */
+    if (n > 0u && (HAL_GetTick() - s_rx_last_ms) > 100u) {
+        out[n] = '\0';
+        n = 0u;
+        return 1;
+    }
     return 0;
 }
 
@@ -106,6 +116,10 @@ void HAL_UART_MspInit(UART_HandleTypeDef *huart)
     gpio.Speed     = GPIO_SPEED_FREQ_HIGH;
     gpio.Alternate = GPIO_AF7_USART3;
     HAL_GPIO_Init(GPIOB, &gpio);
+
+    /* 接收中断必须打开 NVIC，否则 HAL_UART_Receive_IT 永远等不到字节 */
+    HAL_NVIC_SetPriority(DBG_UART_IRQn, 3, 0);
+    HAL_NVIC_EnableIRQ(DBG_UART_IRQn);
 }
 
 /* printf 重定向到 USART3（配合 Keil 的 Use MicroLIB） */

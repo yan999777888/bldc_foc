@@ -10,6 +10,8 @@
 
 #include "bsp_pinmap.h"
 
+extern UART_HandleTypeDef huart_dbg;
+
 void UART_Init(void);
 /* 直接发一段字节，不经过 printf */
 void UART_SendString(const char *s);

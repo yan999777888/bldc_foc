@@ -224,6 +224,7 @@ void Hall_OnEdge(uint8_t raw)
 static void task_1ms(void)
 {
     ADC_GetSample(&s_smp);
+    Hall_PollUpdate();          /* EXTI 兜底：1ms 也能抓到边沿，低速时够用 */
 
     /* ---- 软件保护：任何一条触发都立刻停机 ---- */
     if (g_mode != MODE_STOP) {
@@ -419,6 +420,12 @@ static void task_report(void)
     hall_info_t h;
     Hall_GetCopy(&h);
 
+    /* 实时电平：不看中断有没有来，直接读三个引脚。
+     * 用它和 h.raw（中断/轮询记下来的状态）对比，就能判断是"没信号"还是"中断没触发"：
+     *   live 在变、E 不涨 -> 边沿没进中断（EXTI/NVIC 问题）
+     *   live 一直 111     -> 霍尔没供电或没接 */
+    uint8_t live = Hall_ReadRaw();
+
     const char *state = (g_mode == MODE_STOP) ? " STOP"
                       : ((g_mode == MODE_HALL) ? " HALL" : " OPEN");
 
@@ -427,19 +434,23 @@ static void task_report(void)
      * 直接打印 --- 比打一堆假数字更不容易误导。 */
     if (DRV_IsEnabled()) {
         printf("VBUS=%5.2fV IBUS=%5.2fA NTC=%5.1fC | IA=%6.2f IB=%6.2f IC=%6.2f | "
-               "HALL=%u%u%u dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
+               "HALL=%u%u%u 实时=%u%u%u E=%lu dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
                s_smp.vbus, s_smp.ibus, s_smp.temp_c,
                s_smp.iout_a, s_smp.iout_b, s_smp.iout_c,
                (h.raw >> 2) & 1u, (h.raw >> 1) & 1u, h.raw & 1u,
+               (live >> 2) & 1u, (live >> 1) & 1u, live & 1u,
+               (unsigned long)h.edges,
                h.dir,
                Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
                s_duty * 100.0f,
                DRV_IsFault() ? " FAULT" : "", state);
     } else {
         printf("VBUS=%5.2fV IBUS=%5.2fA NTC=%5.1fC | 相电流 --- (驱动器未使能)     | "
-               "HALL=%u%u%u dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
+               "HALL=%u%u%u 实时=%u%u%u E=%lu dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
                s_smp.vbus, s_smp.ibus, s_smp.temp_c,
                (h.raw >> 2) & 1u, (h.raw >> 1) & 1u, h.raw & 1u,
+               (live >> 2) & 1u, (live >> 1) & 1u, live & 1u,
+               (unsigned long)h.edges,
                h.dir,
                Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
                s_duty * 100.0f,

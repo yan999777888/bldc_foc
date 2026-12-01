@@ -25,6 +25,10 @@ void               Hall_Init(void);
 void               Hall_GetCopy(hall_info_t *out);
 uint8_t            Hall_ReadRaw(void);
 
+/* 1ms 轮询兜底：EXTI 万一没触发，靠它也能更新状态并换相。
+ * 与中断共用同一套状态机，电平没变时直接返回，不会重复计数。 */
+void               Hall_PollUpdate(void);
+
 /* 电频率 = 1 / (6 x 跳变间隔) */
 float              Hall_GetElecFreqHz(void);
 /* 机械转速 rpm = 60e6 / (period_us x 6 x 极对数) */

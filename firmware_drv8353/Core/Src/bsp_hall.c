@@ -71,18 +71,18 @@ uint8_t Hall_ReadRaw(void)
 
 /* ---------------- 边沿处理 ---------------- */
 
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+/* 统一的状态更新：中断和轮询都走这里。
+ * 先比较引脚电平，没变化就直接返回 -- 这样中断和 1ms 轮询同时调用也不会重复计数，
+ * 而且 EXTI 万一没配好，轮询还能兜底换相。 */
+static void hall_process(uint32_t now)
 {
-    if (GPIO_Pin != HALL_A_PIN && GPIO_Pin != HALL_B_PIN && GPIO_Pin != HALL_C_PIN) {
-        return;
-    }
-    if (!s_inited) {
-        return;
+    uint8_t raw = Hall_ReadRaw();
+
+    if (raw == s_hall.raw && s_hall.valid) {
+        return;                     /* 电平没变，不是新边沿 */
     }
 
-    uint32_t now = TIME_Micros();
-    uint8_t  raw = Hall_ReadRaw();
-    int8_t   st  = HALL2STEP[raw & 0x07u];
+    int8_t st = HALL2STEP[raw & 0x07u];
 
     if (st < 0) {
         /* 000 / 111：线序错误或某根霍尔断线，不动计数器 */
@@ -127,6 +127,25 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     s_last_change_ms = HAL_GetTick();
 
     Hall_OnEdge(raw);
+}
+
+void Hall_PollUpdate(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    hall_process(TIME_Micros());
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin != HALL_A_PIN && GPIO_Pin != HALL_B_PIN && GPIO_Pin != HALL_C_PIN) {
+        return;
+    }
+    if (!s_inited) {
+        return;
+    }
+    hall_process(TIME_Micros());
 }
 
 /* ---------------- 查询 ---------------- */

@@ -667,6 +667,15 @@ static void task_cmd(void)
         printf("[速度] 目标=%ld rpm\r\n", (long)s_spd_target);
         break;
 
+    case 'R': case 'r':
+        /* 相对移动：R2 = 从当前位置再转 2 圈（电机轴） */
+        s_pos_target = Hall_GetCount()
+                     + (int32_t)v * (int32_t)(6u * MOTOR_POLE_PAIRS);
+        motor_start(MODE_POS);
+        printf("[位置] 相对 %ld 圈 -> 目标=%ld\r\n",
+               v, (long)s_pos_target);
+        break;
+
     case 'S': case 's':
         motor_stop("串口停机");
         break;
@@ -686,7 +695,7 @@ static void task_cmd(void)
         break;
 
     default:
-        printf("[命令] P<count> / V<rpm> / S / Z / ?\r\n");
+        printf("[命令] P<count> / R<圈> / V<rpm> / S / Z / ?\r\n");
         break;
     }
 }

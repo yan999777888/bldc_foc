@@ -64,6 +64,7 @@ static uint8_t  s_ol_step     = 0;
 static uint32_t s_ol_next_us  = 0;
 static uint32_t s_ramp_tick   = 0;
 static drv_sample_t s_smp;
+static uint8_t   s_clk_fallback = 0;    /* 1 = HSE 起振失败，已降级到 HSI */
 
 /* 按键 */
 typedef struct {
@@ -82,6 +83,7 @@ static btn_t s_btn[3] = {
 
 static void SystemClock_Config(void);
 static void bsp_led_key_init(void);
+static void bsp_boot_signal(void);
 static void btn_scan(void);
 static void motor_start(mode_e m);
 static void motor_stop(const char *why);
@@ -97,14 +99,23 @@ int main(void)
     HAL_Init();
     SystemClock_Config();
 
+    /* LED 先就位：串口看不到东西时，靠闪灯判断程序到底跑没跑 */
+    bsp_led_key_init();
+    bsp_boot_signal();          /* 绿灯闪 3 下 = 程序已进 main */
+
     UART_Init();
     TIME_Init();
-    bsp_led_key_init();
+
+    HAL_Delay(200);             /* 等 USB-TTL / 串口助手就绪，避免开头几个字节丢掉 */
 
     printf("\r\n==============================================\r\n");
     printf(" 探索者F407 + POWER_DRV8353HR_V1 六步换相驱动\r\n");
+    printf(" 调试口 USART3 (PB10=TX / PB11=RX) 115200-8-N-1\r\n");
     printf(" 编译时间: %s %s\r\n", __DATE__, __TIME__);
     printf("==============================================\r\n");
+    if (s_clk_fallback) {
+        printf("[警告] HSE 8MHz 起振失败，已降级到内部 HSI 16MHz\r\n");
+    }
 
     /* 先关管再使能外设，顺序不能反 */
     DRV_Init();          /* EN=低，TIM1 跑起来但三相栅极全关 */
@@ -327,6 +338,18 @@ static void bsp_led_key_init(void)
     HAL_GPIO_Init(GPIOE, &gpio);
 }
 
+/* 上电提示：绿灯闪 3 下。串口看不到东西时，靠这个判断程序跑没跑起来。
+ * 看到闪 3 下还不通串口 -> 问题在 USART3 接线/跳线，不在程序。 */
+static void bsp_boot_signal(void)
+{
+    for (uint8_t i = 0; i < 3u; i++) {
+        HAL_GPIO_WritePin(LED_G_PORT, LED_G_PIN, GPIO_PIN_RESET);
+        HAL_Delay(120);
+        HAL_GPIO_WritePin(LED_G_PORT, LED_G_PIN, GPIO_PIN_SET);
+        HAL_Delay(120);
+    }
+}
+
 static void btn_scan(void)
 {
     for (uint8_t i = 0; i < 3u; i++) {
@@ -394,7 +417,23 @@ static void SystemClock_Config(void)
     RCC_OscInitStruct.PLL.PLLP       = RCC_PLLP_DIV2;
     RCC_OscInitStruct.PLL.PLLQ       = 4;
     if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
-        Error_Handler();
+        /* HSE 起不来（晶振/负载电容/焊接问题）：不要死循环，
+         * 退回内部 HSI 16MHz，至少让串口还能说话。
+         * 16MHz/8*168/2 = 168MHz，VCO=336MHz 在允许范围内。 */
+        s_clk_fallback = 1;
+
+        RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+        RCC_OscInitStruct.HSIState       = RCC_HSI_ON;
+        RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+        RCC_OscInitStruct.PLL.PLLState   = RCC_PLL_ON;
+        RCC_OscInitStruct.PLL.PLLSource  = RCC_PLLSOURCE_HSI;
+        RCC_OscInitStruct.PLL.PLLM       = 8;
+        RCC_OscInitStruct.PLL.PLLN       = 168;
+        RCC_OscInitStruct.PLL.PLLP       = RCC_PLLP_DIV2;
+        RCC_OscInitStruct.PLL.PLLQ       = 7;
+        if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+            Error_Handler();            /* 连 HSI 都起不来，只能红灯慢闪 */
+        }
     }
 
     RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
@@ -410,7 +449,23 @@ static void SystemClock_Config(void)
 
 void Error_Handler(void)
 {
+    /* 硬错误：红灯 2Hz 慢闪。串口不响的时候，红灯慢闪 = 初始化失败，
+     * 红灯完全不亮也不闪 = 程序根本没跑（下载 / BOOT0 / 供电问题）。 */
+    GPIO_InitTypeDef gpio = {0};
+
     __disable_irq();
+    __HAL_RCC_GPIOF_CLK_ENABLE();
+    HAL_GPIO_WritePin(LED_R_PORT, LED_R_PIN, GPIO_PIN_SET);
+    gpio.Pin   = LED_R_PIN;
+    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull  = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(LED_R_PORT, &gpio);
+
     while (1) {
+        for (volatile uint32_t i = 0; i < 400000u; i++) {
+            __NOP();
+        }
+        HAL_GPIO_TogglePin(LED_R_PORT, LED_R_PIN);
     }
 }

@@ -276,6 +276,11 @@ static void task_1ms(void)
         if (d < 0.0f)           d = 0.0f;
         if (d > SPEED_DUTY_MAX) d = SPEED_DUTY_MAX;
 
+        /* 限速：允许每毫秒最多涨 0.002（0->30% 约 150ms），
+         * 否则一起步 PI 就直接给 20%+，电流冲击很大 */
+        if (d > s_duty + 0.002f) d = s_duty + 0.002f;
+        if (d < s_duty - 0.004f) d = s_duty - 0.004f;
+
         s_duty_target = d;
         s_duty        = d;          /* 速度环直接输出，不再走缓升 */
         DRV_SetDuty(s_duty);
@@ -338,6 +343,12 @@ static void motor_start(mode_e m)
     s_ramp_tick   = HAL_GetTick();
     s_spd_int     = 0.0f;
     Hall_Reset();
+
+    /* 关键：先关管，否则从开环切到闭环时（上一个模式还在 PWM），
+     * 标定会把正在流动的相电流当成"零点"记下来，之后所有电流读数
+     * 都整体偏掉几安 -- 实测偏到 -5~+7A，正好对得上"相电流 7A 而母线只有 0.2A"。 */
+    DRV_Coast();
+    TIME_DelayUs(20000);            /* 等续流电流衰减到 0 */
 
     DRV_Enable();
     /* 唤醒 + 电流放大器建立需要时间。原来只等 20ms 就标定，

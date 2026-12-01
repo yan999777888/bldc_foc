@@ -35,6 +35,14 @@ static float s_off_bus = 0.0f;
 /* 真实 VDDA，由 VREFINT 反推；初始给名义值 */
 static float s_vdda = 3.3f;
 
+/* 一阶低通：ADC_GetSample 在 1kHz 任务里调用，alpha=0.02 -> 时间常数约 50ms。
+ * 实测各通道有 ±30 计数（约 ±25mV）的共模漂移，主要表现为 VBUS 在 11.6~13.3V 之间晃、
+ * 相电流空载读 ±5A。主因是两块板之间地线上的开关电流压降（共模），不是分压算错。
+ * 显示和保护用滤波值；以后做电流环要用原始值，直接读 out->raw。 */
+#define ADC_LPF_ALPHA   0.02f
+static float   s_lpf[5];        /* iout_a, iout_b, iout_c, ibus, vbus */
+static uint8_t s_lpf_init = 0;
+
 #define ADC_VREF_NOMINAL 3.3f
 #define R_SHUNT_OHM     0.002f
 #define GAIN_PHASE      5.0f
@@ -142,6 +150,7 @@ void ADC_CalibrateOffset(uint16_t n)
     s_off[2] = sc / (float)n;
     s_off_bus = sb_bus / (float)n;
     s_offset_ok = 1;
+    s_lpf_init  = 0;            /* 零点变了，滤波器重新起步，免得带着旧值漂 */
 }
 
 /* ---------------- 采样 ---------------- */
@@ -177,6 +186,27 @@ void ADC_GetSample(drv_sample_t *out)
     }
 
     out->offset_ok = s_offset_ok;
+
+    /* ---- 显示/保护用的低通值 ---- */
+    if (!s_lpf_init) {
+        s_lpf[0] = out->iout_a;
+        s_lpf[1] = out->iout_b;
+        s_lpf[2] = out->iout_c;
+        s_lpf[3] = out->ibus;
+        s_lpf[4] = out->vbus;
+        s_lpf_init = 1;
+    } else {
+        s_lpf[0] += ADC_LPF_ALPHA * (out->iout_a - s_lpf[0]);
+        s_lpf[1] += ADC_LPF_ALPHA * (out->iout_b - s_lpf[1]);
+        s_lpf[2] += ADC_LPF_ALPHA * (out->iout_c - s_lpf[2]);
+        s_lpf[3] += ADC_LPF_ALPHA * (out->ibus   - s_lpf[3]);
+        s_lpf[4] += ADC_LPF_ALPHA * (out->vbus   - s_lpf[4]);
+    }
+    out->iout_a = s_lpf[0];
+    out->iout_b = s_lpf[1];
+    out->iout_c = s_lpf[2];
+    out->ibus   = s_lpf[3];
+    out->vbus   = s_lpf[4];
 }
 
 float ADC_GetVdda(void)

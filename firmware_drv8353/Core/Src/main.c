@@ -419,16 +419,32 @@ static void task_report(void)
     hall_info_t h;
     Hall_GetCopy(&h);
 
-    printf("VBUS=%5.2fV IBUS=%5.2fA NTC=%5.1fC | IA=%6.2f IB=%6.2f IC=%6.2f | "
-           "HALL=%u%u%u dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
-           s_smp.vbus, s_smp.ibus, s_smp.temp_c,
-           s_smp.iout_a, s_smp.iout_b, s_smp.iout_c,
-           (h.raw >> 2) & 1u, (h.raw >> 1) & 1u, h.raw & 1u,
-           h.dir,
-           Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
-           s_duty * 100.0f,
-           DRV_IsFault() ? " FAULT" : "",
-           (g_mode == MODE_STOP) ? " STOP" : ((g_mode == MODE_HALL) ? " HALL" : " OPEN"));
+    const char *state = (g_mode == MODE_STOP) ? " STOP"
+                      : ((g_mode == MODE_HALL) ? " HALL" : " OPEN");
+
+    /* DRV_EN=0 时 DRV8353 的三路电流放大器是关断的，SOx 高阻，
+     * 这时读到的相电流是悬空噪声（实测能跳到 ±5A），不具备任何意义。
+     * 直接打印 --- 比打一堆假数字更不容易误导。 */
+    if (DRV_IsEnabled()) {
+        printf("VBUS=%5.2fV IBUS=%5.2fA NTC=%5.1fC | IA=%6.2f IB=%6.2f IC=%6.2f | "
+               "HALL=%u%u%u dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
+               s_smp.vbus, s_smp.ibus, s_smp.temp_c,
+               s_smp.iout_a, s_smp.iout_b, s_smp.iout_c,
+               (h.raw >> 2) & 1u, (h.raw >> 1) & 1u, h.raw & 1u,
+               h.dir,
+               Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
+               s_duty * 100.0f,
+               DRV_IsFault() ? " FAULT" : "", state);
+    } else {
+        printf("VBUS=%5.2fV IBUS=%5.2fA NTC=%5.1fC | 相电流 --- (驱动器未使能)     | "
+               "HALL=%u%u%u dir=%+d rpm=%6.1f duty=%3.0f%%%s%s\r\n",
+               s_smp.vbus, s_smp.ibus, s_smp.temp_c,
+               (h.raw >> 2) & 1u, (h.raw >> 1) & 1u, h.raw & 1u,
+               h.dir,
+               Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
+               s_duty * 100.0f,
+               DRV_IsFault() ? " FAULT" : "", state);
+    }
 }
 
 /* ==========================================================================

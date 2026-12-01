@@ -196,6 +196,8 @@ float Hall_GetSpeedRpm(uint8_t pole_pairs)
     uint32_t p = s_hall.period_us;
     /* 周期短到 150us 以下（>1.1 万转）一定是干扰，直接报 0，别显示三万转 */
     if (pole_pairs == 0u || p < 150u) return 0.0f;
+    /* 300ms 没有新边沿就当作已停转，否则会一直显示上一次的转速 */
+    if (Hall_IsStalled(300u)) return 0.0f;
     return 60000000.0f / ((float)p * 6.0f * (float)pole_pairs);
 }
 

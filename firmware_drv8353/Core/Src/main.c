@@ -404,6 +404,10 @@ static void motor_stop(const char *why)
     s_duty_target = 0.0f;
     DRV_Disable();                  /* 先关管，再断 EN */
 
+    /* 停机顺便把霍尔计数器清零：这样"按 KEY2 -> 手转一圈 -> 读 E"就是
+     * 极对数标定流程，E / 6 = 极对数（必须只朝一个方向转）。 */
+    Hall_Reset();
+
     printf("[停机] 原因: %s\r\n", why);
     HAL_GPIO_WritePin(LED_G_PORT, LED_G_PIN, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LED_R_PORT, LED_R_PIN, GPIO_PIN_RESET);   /* 红灯亮 */

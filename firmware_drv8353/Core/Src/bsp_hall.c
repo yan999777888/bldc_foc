@@ -211,12 +211,30 @@ float Hall_GetElecAngleDeg(void)
 void Hall_Reset(void)
 {
     __disable_irq();
-    s_hall.count    = 0;
+    /* 注意：这里不清 count -- 位置控制要用绝对位置，
+     * 每次启停都清零的话位置就丢了。清零请用 Hall_ZeroCount()。 */
     s_hall.edges    = 0;
     s_hall.period_us = 0;
     s_hall.dir      = 0;
     s_hall.valid    = 0;
     s_hall.last_us  = TIME_Micros();
+    __enable_irq();
+}
+
+int32_t Hall_GetCount(void)
+{
+    return s_hall.count;
+}
+
+int8_t Hall_GetDir(void)
+{
+    return s_hall.dir;
+}
+
+void Hall_ZeroCount(void)
+{
+    __disable_irq();
+    s_hall.count = 0;
     __enable_irq();
 }
 

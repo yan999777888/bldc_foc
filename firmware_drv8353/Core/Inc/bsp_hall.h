@@ -40,7 +40,12 @@ float              Hall_GetSpeedRpm(uint8_t pole_pairs);
 /* 电角度（0~360，按步数估算，不含步内插值） */
 float              Hall_GetElecAngleDeg(void);
 
+/* 清速度/周期状态，但保留位置计数（位置控制需要绝对位置） */
 void               Hall_Reset(void);
+/* 位置计数：每接受一个边沿 +/-1，机械角度 = count / (6 x 极对数) 圈 */
+int32_t            Hall_GetCount(void);
+int8_t             Hall_GetDir(void);
+void               Hall_ZeroCount(void);
 /* 超过 timeout_ms 没有跳变 -> 认为堵转/停转 */
 uint8_t            Hall_IsStalled(uint32_t timeout_ms);
 

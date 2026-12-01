@@ -14,4 +14,7 @@ void UART_Init(void);
 /* 直接发一段字节，不经过 printf */
 void UART_SendString(const char *s);
 
+/* 取一整行命令（\r 或 \n 结尾）。收到返回 1，否则 0。 */
+int UART_ReadLine(char *out, uint8_t maxlen);
+
 #endif /* __BSP_UART_H */

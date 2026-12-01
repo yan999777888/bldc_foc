@@ -21,6 +21,18 @@
 static TIM_HandleTypeDef htim1;
 
 static uint8_t  s_step   = 0;
+static int8_t   s_dir    = 1;        /* +1 正转 / -1 反转 */
+
+/* 反转换相：把 HA 与 HB 对调。配合 apply_step 里的相位对调，
+ * 等价于物理上把两根相线和两根霍尔线同时交换。 */
+static const uint8_t MIRROR_RAW[8] = {0,1,4,5,2,3,6,7};
+
+static inline uint8_t swap_ph(uint8_t ph)
+{
+    if (ph == PH_A) return PH_B;
+    if (ph == PH_B) return PH_A;
+    return PH_C;
+}
 static uint8_t  s_gate_on = 0;      /* 栅极是否已使能 */
 static float    s_duty   = 0.0f;
 static uint16_t s_ccr    = 0;
@@ -254,9 +266,15 @@ static void apply_step(uint8_t step)
 {
     if (step > 5u) { DRV_Coast(); return; }
 
-    const uint8_t pwm = STEP_TBL[step].pwm;
-    const uint8_t low = STEP_TBL[step].low;
-    const uint8_t flo = STEP_TBL[step].flo;
+    uint8_t pwm = STEP_TBL[step].pwm;
+    uint8_t low = STEP_TBL[step].low;
+    uint8_t flo = STEP_TBL[step].flo;
+
+    if (s_dir < 0) {                /* 反向：A/B 两相交换 */
+        pwm = swap_ph(pwm);
+        low = swap_ph(low);
+        flo = swap_ph(flo);
+    }
 
     s_step = step;
     s_ccr  = duty_to_ccr(s_duty);
@@ -278,9 +296,23 @@ void DRV_ApplyStep(uint8_t step)
     apply_step(step);
 }
 
+void DRV_SetDirection(int8_t dir)
+{
+    s_dir = (dir < 0) ? -1 : 1;
+}
+
+int8_t DRV_GetDirection(void)
+{
+    return s_dir;
+}
+
 void DRV_ApplyHall(uint8_t hall_raw)
 {
-    int8_t st = HALL2STEP[hall_raw & 0x07u];
+    uint8_t raw = (uint8_t)(hall_raw & 0x07u);
+    if (s_dir < 0) {
+        raw = MIRROR_RAW[raw];      /* 反向：霍尔 HA/HB 也对调 */
+    }
+    int8_t st = HALL2STEP[raw];
     if (st < 0) {
         DRV_Coast();        /* 霍尔状态非法（000/111）：立即关管，别赌 */
         return;

@@ -25,6 +25,7 @@
 
 #include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
 
 /* ==========================================================================
  *                              可调参数
@@ -62,6 +63,15 @@
 #define SPEED_KI                0.00003f/* 积分，1kHz 调用 */
 #define SPEED_DUTY_MAX          0.35f   /* 占空比上限，防止堵转时硬顶 */
 
+/* 位置环（级联）。单位：count = 一个霍尔边沿 = 1/(6*极对数) 圈机械角。
+ * 4 极对 -> 一圈 24 个 count；30:1 减速箱 -> 输出轴一圈 720 个 count。 */
+#define POS_KP                  10.0f   /* 每个 count 误差给多少 rpm */
+#define POS_VMAX                700.0f  /* 位置移动时的最高转速 */
+#define POS_KP_V                0.0008f /* 速度环 P */
+#define POS_KI_V                0.000015f/* 速度环 I（1kHz） */
+#define POS_DUTY_MAX            0.50f   /* 位置模式占空比上限 */
+#define POS_DEADBAND            3       /* 到位判定：±3 count（约 1/8 圈） */
+
 /* ==========================================================================
  *                              内部变量
  * ========================================================================== */
@@ -69,7 +79,8 @@
 typedef enum {
     MODE_STOP = 0,
     MODE_OPENLOOP,
-    MODE_HALL
+    MODE_HALL,
+    MODE_POS            /* 位置控制：位置P -> 速度PI -> 占空比 */
 } mode_e;
 
 static volatile mode_e g_mode = MODE_STOP;
@@ -82,6 +93,10 @@ static uint32_t s_ramp_tick   = 0;
 static drv_sample_t s_smp;
 static uint8_t   s_clk_fallback = 0;    /* 1 = HSE 起振失败，已降级到 HSI */
 static float     s_spd_int      = 0.0f; /* 速度环积分项 */
+static float     s_spd_target   = 300.0f; /* 速度模式目标 rpm，可由串口改 */
+static int32_t   s_pos_target   = 0;    /* 位置模式目标 count */
+static float     s_pos_int      = 0.0f; /* 位置环速度积分 */
+static int8_t    s_pos_dir      = 1;    /* 位置模式当前方向 */
 
 /* 按键 */
 typedef struct {
@@ -106,6 +121,8 @@ static void motor_start(mode_e m);
 static void motor_stop(const char *why);
 static void task_1ms(void);
 static void task_report(void);
+static void task_position(void);
+static void task_cmd(void);
 
 /* ==========================================================================
  *                                  主函数
@@ -213,6 +230,7 @@ int main(void)
         if ((uint32_t)(now - last_5ms) >= 5u) {
             last_5ms = now;
             btn_scan();
+            task_cmd();
         }
         if ((uint32_t)(now - last_1s) >= 1000u) {
             last_1s = now;
@@ -227,7 +245,7 @@ int main(void)
 
 void Hall_OnEdge(uint8_t raw)
 {
-    if (g_mode == MODE_HALL) {
+    if (g_mode == MODE_HALL || g_mode == MODE_POS) {
         DRV_ApplyHall(raw);
     }
 }
@@ -235,6 +253,66 @@ void Hall_OnEdge(uint8_t raw)
 /* ==========================================================================
  *                              1ms 周期任务
  * ========================================================================== */
+
+/* 位置环：位置 P -> 速度目标 -> 速度 PI -> 占空比
+ * count 单位说明：一个 count = 一个霍尔边沿 = 1/(6*4) = 1/24 圈（电机轴）
+ * 30:1 减速箱后，输出轴一圈 = 720 count */
+static void task_position(void)
+{
+    int32_t pos   = Hall_GetCount();
+    int32_t perr  = s_pos_target - pos;
+    int32_t aperr = (perr >= 0) ? perr : -perr;
+
+    float rpm_u = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
+    float vmeas = (float)Hall_GetDir() * rpm_u;
+
+    /* 到位：误差进死区、转速也降下来了 -> 断电滑行 */
+    if (aperr <= POS_DEADBAND && fabsf(vmeas) < 30.0f) {
+        s_pos_int     = 0.0f;
+        s_duty        = 0.0f;
+        s_duty_target = 0.0f;
+        DRV_SetDuty(0.0f);
+        return;
+    }
+
+    float vcmd = POS_KP * (float)perr;
+    if (vcmd >  POS_VMAX) vcmd =  POS_VMAX;
+    if (vcmd < -POS_VMAX) vcmd = -POS_VMAX;
+    /* 小误差时给个最小速度，避免"差几个 count 就推不动" */
+    if (vcmd >= 0.0f && vcmd < 20.0f) vcmd =  20.0f;
+    if (vcmd <  0.0f && vcmd > -20.0f) vcmd = -20.0f;
+
+    /* 反向必须先把转速降下来：六步换相不能瞬间反转 */
+    int8_t want = (vcmd >= 0.0f) ? 1 : -1;
+    if (want != s_pos_dir) {
+        if (fabsf(vmeas) > 60.0f) {
+            s_duty    = 0.0f;
+            s_pos_int = 0.0f;
+            DRV_SetDuty(0.0f);
+            return;
+        }
+        s_pos_dir = want;
+        DRV_SetDirection(want);
+        s_pos_int = 0.0f;
+    }
+
+    float verr = vcmd - vmeas;
+    s_pos_int += POS_KI_V * verr;
+    if (s_pos_int < 0.0f)         s_pos_int = 0.0f;
+    if (s_pos_int > POS_DUTY_MAX) s_pos_int = POS_DUTY_MAX;
+
+    float d = s_pos_int + POS_KP_V * verr;
+    if (d < 0.0f)         d = 0.0f;
+    if (d > POS_DUTY_MAX) d = POS_DUTY_MAX;
+
+    /* 占空比限速，避免一上来就顶满 */
+    if (d > s_duty + 0.003f) d = s_duty + 0.003f;
+    if (d < s_duty - 0.006f) d = s_duty - 0.006f;
+
+    s_duty        = d;
+    s_duty_target = d;
+    DRV_SetDuty(d);
+}
 
 static void task_1ms(void)
 {
@@ -265,9 +343,14 @@ static void task_1ms(void)
     /* ---- 霍尔闭环：速度环（PI）----
      * 之前闭环是固定 15% 占空比，电机只会停在"电磁转矩 = 负载转矩"的平衡点，
      * 不会自己往上加速。转速要能攀升必须靠闭环调节占空比。 */
+    if (g_mode == MODE_POS) {
+        task_position();
+        return;                     /* 位置模式走自己的环，不走下面 */
+    }
+
     if (g_mode == MODE_HALL) {
         float rpm = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
-        float err = SPEED_TARGET_RPM - rpm;
+        float err = s_spd_target - rpm;
 
         s_spd_int += SPEED_KI * err;
         if (s_spd_int < 0.0f)          s_spd_int = 0.0f;
@@ -339,7 +422,8 @@ static void motor_start(mode_e m)
     }
 
     s_duty        = 0.0f;
-    s_duty_target = (m == MODE_HALL) ? DUTY_TARGET_HALL : DUTY_TARGET_OL;
+    s_duty_target = (m == MODE_HALL) ? DUTY_TARGET_HALL
+                  : (m == MODE_POS  ? 0.0f : DUTY_TARGET_OL);
     s_elec_hz     = OL_ELEC_HZ_START;
     s_ramp_tick   = HAL_GetTick();
     s_spd_int     = 0.0f;
@@ -376,6 +460,14 @@ static void motor_start(mode_e m)
     ADC_GetSample(&s_smp);
     printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA (应接近 0)\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
+
+    if (m == MODE_POS) {
+        /* 按目标位置决定初始方向 */
+        int32_t perr0 = s_pos_target - Hall_GetCount();
+        s_pos_dir = (perr0 >= 0) ? 1 : -1;
+        DRV_SetDirection(s_pos_dir);
+        s_pos_int = 0.0f;
+    }
 
     if (m == MODE_OPENLOOP) {
         s_ol_step    = 0u;
@@ -492,7 +584,8 @@ static void task_report(void)
     uint8_t live = Hall_ReadRaw();
 
     const char *state = (g_mode == MODE_STOP) ? " STOP"
-                      : ((g_mode == MODE_HALL) ? " HALL" : " OPEN");
+                      : ((g_mode == MODE_HALL) ? " HALL"
+                      : ((g_mode == MODE_POS)  ? " POS" : " OPEN"));
 
     /* DRV_EN=0 时 DRV8353 的三路电流放大器是关断的，SOx 高阻，
      * 这时读到的相电流是悬空噪声（实测能跳到 ±5A），不具备任何意义。
@@ -520,6 +613,66 @@ static void task_report(void)
                Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
                s_duty * 100.0f,
                DRV_IsFault() ? " FAULT" : "", state);
+    }
+}
+
+/* ==========================================================================
+ *                            串口命令
+ *  P<count>  位置模式，目标为霍尔计数（可为负）  例: P720  = 输出轴正转一圈
+ *  V<rpm>    速度模式，目标转速                  例: V300
+ *  S         停机
+ *  Z         位置计数清零（同时目标清零）
+ *  ?         立即打印一次状态
+ * ========================================================================== */
+
+static void task_cmd(void)
+{
+    char line[24];
+
+    if (!UART_ReadLine(line, sizeof(line))) {
+        return;
+    }
+
+    char  c = line[0];
+    long  v = atol(&line[1]);
+
+    switch (c) {
+    case 'P': case 'p':
+        s_pos_target = (int32_t)v;
+        motor_start(MODE_POS);
+        printf("[位置] 目标=%ld 当前=%ld (1圈输出=720) 方向=%d\r\n",
+               (long)s_pos_target, (long)Hall_GetCount(), (int)s_pos_dir);
+        break;
+
+    case 'V': case 'v':
+        if (v > 0) {
+            s_spd_target = (float)v;
+        }
+        motor_start(MODE_HALL);
+        printf("[速度] 目标=%ld rpm\r\n", (long)s_spd_target);
+        break;
+
+    case 'S': case 's':
+        motor_stop("串口停机");
+        break;
+
+    case 'Z': case 'z':
+        motor_stop("清零");
+        Hall_ZeroCount();
+        s_pos_target = 0;
+        printf("[位置] 计数已清零\r\n");
+        break;
+
+    case '?':
+        printf("[状态] 模式=%d 位置=%ld 目标=%ld 转速=%.0f dir=%d duty=%.1f%%\r\n",
+               (int)g_mode, (long)Hall_GetCount(), (long)s_pos_target,
+               Hall_GetSpeedRpm(MOTOR_POLE_PAIRS), (int)Hall_GetDir(),
+               s_duty * 100.0f);
+        break;
+
+    default:
+        printf("[命令] P<count> / V<rpm> / S / Z / ?\r\n");
+        break;
     }
 }
 

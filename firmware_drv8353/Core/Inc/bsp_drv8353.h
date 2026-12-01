@@ -37,6 +37,11 @@ float   DRV_GetDuty(void);
 void    DRV_ApplyStep(uint8_t step);
 void    DRV_ApplyHall(uint8_t hall_raw);
 
+/* 方向：+1 正转，-1 反转。
+ * 实现等价于"同时交换两根相线和两根霍尔线"，换相表不用改。 */
+void    DRV_SetDirection(int8_t dir);
+int8_t  DRV_GetDirection(void);
+
 /* 三相全部关断（悬空，惯性滑行） */
 void    DRV_Coast(void);
 /* 三相下桥全通（能耗制动） */

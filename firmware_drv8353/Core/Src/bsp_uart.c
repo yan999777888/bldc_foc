@@ -17,6 +17,13 @@
 
 UART_HandleTypeDef huart_dbg;
 
+/* ---- 接收环形缓冲：上位机下发行指令（P/V/S/Z/?） ---- */
+#define UART_RX_SIZE   64
+static volatile uint8_t s_rx_buf[UART_RX_SIZE];
+static volatile uint8_t s_rx_head = 0;
+static volatile uint8_t s_rx_tail = 0;
+static uint8_t s_rx_byte;
+
 void UART_Init(void)
 {
     huart_dbg.Instance          = DBG_UART;
@@ -30,6 +37,51 @@ void UART_Init(void)
     if (HAL_UART_Init(&huart_dbg) != HAL_OK) {
         Error_Handler();
     }
+
+    /* 打开接收中断，一个字节一个字节地收 */
+    HAL_UART_Receive_IT(&huart_dbg, &s_rx_byte, 1);
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance != DBG_UART) {
+        return;
+    }
+    uint8_t next = (uint8_t)((s_rx_head + 1u) % UART_RX_SIZE);
+    if (next != s_rx_tail) {            /* 满了就丢，不覆盖未读数据 */
+        s_rx_buf[s_rx_head] = s_rx_byte;
+        s_rx_head = next;
+    }
+    HAL_UART_Receive_IT(&huart_dbg, &s_rx_byte, 1);
+}
+
+/* 取一整行（以 \r 或 \n 结尾），收到返回 1，否则 0 */
+int UART_ReadLine(char *out, uint8_t maxlen)
+{
+    static uint8_t n = 0;
+    char c;
+
+    if (maxlen < 2u) {
+        return 0;
+    }
+
+    while (s_rx_tail != s_rx_head) {
+        c = (char)s_rx_buf[s_rx_tail];
+        s_rx_tail = (uint8_t)((s_rx_tail + 1u) % UART_RX_SIZE);
+
+        if (c == '\r' || c == '\n') {
+            if (n == 0u) {
+                continue;
+            }
+            out[n] = '\0';
+            n = 0u;
+            return 1;
+        }
+        if (n < (uint8_t)(maxlen - 1u)) {
+            out[n++] = c;
+        }
+    }
+    return 0;
 }
 
 void UART_SendString(const char *s)

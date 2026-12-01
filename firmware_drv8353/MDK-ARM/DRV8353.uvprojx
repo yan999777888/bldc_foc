@@ -435,7 +435,12 @@
               <FileType>1</FileType>
               <FilePath>../Core/Src/bsp_uart.c</FilePath>
             </File>
-          </Files>
+                      <File>
+              <FileName>bsp_proto.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/bsp_proto.c</FilePath>
+            </File>
+</Files>
         </Group>
         <Group>
           <GroupName>Drivers/STM32F4xx_HAL_Driver</GroupName>

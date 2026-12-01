@@ -20,11 +20,15 @@
 .
 ├── firmware_drv8353/          # Keil 工程 + 全部源码
 │   ├── Core/
-│   │   ├── Inc/ bsp_pinmap.h  bsp_drv8353.h  bsp_hall.h  bsp_adc.h  bsp_time.h  bsp_uart.h
+│   │   ├── Inc/ bsp_pinmap.h  bsp_drv8353.h  bsp_hall.h  bsp_adc.h  bsp_time.h  bsp_uart.h  bsp_proto.h
 │   │   └── Src/ main.c  bsp_*.c  stm32f4xx_it.c
 │   ├── Drivers/               # STM32Cube HAL V1.28.3（含 ADC / TIM / UART）
 │   ├── MDK-ARM/DRV8353.uvprojx  ← 打开这个
-│   └── README.md              ← 接线表 + 调试步骤（先读这个）
+│   └── README.md              ← 接线 / 协议 / 控制体系 / FOC 路线（先读这个）
+└── host/                      # 上位机（Windows / Ubuntu 20.04 通用）
+    ├── motor_gui.py           # 图形界面：状态监控 + 指令下发 + 曲线 + CSV
+    ├── motor_cli.py           # 命令行版（SSH / 脚本 / 后续接 ROS）
+    └── README.md
 ├── .gitignore
 └── .gitattributes
 ```

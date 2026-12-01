@@ -22,6 +22,7 @@
 #include "bsp_drv8353.h"
 #include "bsp_adc.h"
 #include "bsp_uart.h"
+#include "bsp_proto.h"
 
 #include <stdio.h>
 #include <math.h>
@@ -72,6 +73,14 @@
 #define POS_DUTY_MAX            0.50f   /* 位置模式占空比上限 */
 #define POS_DEADBAND            3       /* 到位判定：±3 count（约 1/8 圈） */
 
+/* 力矩（电流）环。反馈是相电流绝对值最大者。
+ * 注意：当前相电流经过 50ms 低通，所以这个环带宽只有几赫兹，
+ * 只能做"加载/保压/限扭"，不能当高性能转矩环用。FOC 之后替换。 */
+#define TRQ_KP                  0.02f   /* 每安培误差给多少占空比 */
+#define TRQ_KI                  0.0006f /* 积分，1kHz */
+#define TRQ_DUTY_MAX            0.45f
+#define TRQ_IMAX                20.0f   /* 目标电流上限 */
+
 /* ==========================================================================
  *                              内部变量
  * ========================================================================== */
@@ -80,7 +89,8 @@ typedef enum {
     MODE_STOP = 0,
     MODE_OPENLOOP,
     MODE_HALL,
-    MODE_POS            /* 位置控制：位置P -> 速度PI -> 占空比 */
+    MODE_POS,           /* 位置控制：位置P -> 速度PI -> 占空比 */
+    MODE_TORQUE         /* 力矩（电流）控制 */
 } mode_e;
 
 static volatile mode_e g_mode = MODE_STOP;
@@ -100,6 +110,12 @@ static int8_t    s_pos_dir      = 1;    /* 位置模式当前方向 */
 static int32_t   s_pos_best     = 0x7FFFFFFF; /* 位置模式见过的最小误差 */
 static uint32_t  s_pos_ok_ms    = 0;    /* 上次刷新最小误差的时刻 */
 static uint8_t   s_pos_braking  = 0;    /* 1 = 到位刹车中，暂停换相 */
+static float     s_trq_target   = 0.0f; /* 力矩模式目标相电流 A */
+static float     s_trq_int      = 0.0f; /* 力矩环积分 */
+static int8_t    s_trq_dir      = 1;    /* 力矩模式方向 */
+static uint16_t  s_flags        = 0;    /* 故障位 */
+static uint16_t  s_tele_hz      = 10;   /* 遥测频率 */
+static uint32_t  s_tele_next    = 0;
 
 /* 按键 */
 typedef struct {
@@ -125,7 +141,9 @@ static void motor_stop(const char *why);
 static void task_1ms(void);
 static void task_report(void);
 static void task_position(void);
+static void task_torque(void);
 static void task_cmd(void);
+static void task_telemetry(void);
 
 /* ==========================================================================
  *                                  主函数
@@ -229,6 +247,7 @@ int main(void)
         if ((uint32_t)(now - last_1ms) >= 1u) {
             last_1ms = now;
             task_1ms();
+            task_telemetry();
         }
         if ((uint32_t)(now - last_5ms) >= 5u) {
             last_5ms = now;
@@ -250,7 +269,7 @@ void Hall_OnEdge(uint8_t raw)
 {
     if (g_mode == MODE_HALL) {
         DRV_ApplyHall(raw);
-    } else if (g_mode == MODE_POS && !s_pos_braking) {
+    } else if ((g_mode == MODE_POS && !s_pos_braking) || g_mode == MODE_TORQUE) {
         /* 到位刹车期间不能用换相覆盖刹车状态 */
         DRV_ApplyHall(raw);
     }
@@ -345,6 +364,34 @@ static void task_position(void)
     DRV_SetDuty(d);
 }
 
+/* 力矩（电流）环：把相电流推到目标值。
+ * 反馈取三相绝对值最大者（六步换相下任何时刻只有两相导通）。 */
+static void task_torque(void)
+{
+    float ia = fabsf(s_smp.iout_a);
+    float ib = fabsf(s_smp.iout_b);
+    float ic = fabsf(s_smp.iout_c);
+    float imax = ia > ib ? ia : ib;
+    if (ic > imax) imax = ic;
+
+    float err = s_trq_target - imax;
+
+    s_trq_int += TRQ_KI * err;
+    if (s_trq_int < 0.0f)        s_trq_int = 0.0f;
+    if (s_trq_int > TRQ_DUTY_MAX) s_trq_int = TRQ_DUTY_MAX;
+
+    float d = s_trq_int + TRQ_KP * err;
+    if (d < 0.0f)        d = 0.0f;
+    if (d > TRQ_DUTY_MAX) d = TRQ_DUTY_MAX;
+
+    if (d > s_duty + 0.002f) d = s_duty + 0.002f;
+    if (d < s_duty - 0.004f) d = s_duty - 0.004f;
+
+    s_duty        = d;
+    s_duty_target = d;
+    DRV_SetDuty(d);
+}
+
 static void task_1ms(void)
 {
     ADC_GetSample(&s_smp);
@@ -377,6 +424,11 @@ static void task_1ms(void)
     if (g_mode == MODE_POS) {
         task_position();
         return;                     /* 位置模式走自己的环，不走下面 */
+    }
+
+    if (g_mode == MODE_TORQUE) {
+        task_torque();
+        return;
     }
 
     if (g_mode == MODE_HALL) {
@@ -453,8 +505,9 @@ static void motor_start(mode_e m)
     }
 
     s_duty        = 0.0f;
-    s_duty_target = (m == MODE_HALL) ? DUTY_TARGET_HALL
-                  : (m == MODE_POS  ? 0.0f : DUTY_TARGET_OL);
+    s_duty_target = (m == MODE_HALL)   ? DUTY_TARGET_HALL
+                  : (m == MODE_POS)    ? 0.0f
+                  : (m == MODE_TORQUE) ? 0.0f : DUTY_TARGET_OL;
     s_elec_hz     = OL_ELEC_HZ_START;
     s_ramp_tick   = HAL_GetTick();
     s_spd_int     = 0.0f;
@@ -491,6 +544,11 @@ static void motor_start(mode_e m)
     ADC_GetSample(&s_smp);
     printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA (应接近 0)\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
+
+    if (m == MODE_TORQUE) {
+        s_trq_int = 0.0f;
+        DRV_SetDirection(s_trq_dir);
+    }
 
     if (m == MODE_POS) {
         /* 按目标位置决定初始方向 */
@@ -670,62 +728,111 @@ static void task_report(void)
 
 static void task_cmd(void)
 {
-    char line[24];
+    proto_cmd_t c = PROTO_Poll();
 
-    if (!UART_ReadLine(line, sizeof(line))) {
+    switch (c.id) {
+    case CMD_NONE:
         return;
-    }
 
-    char  c = line[0];
-    long  v = atol(&line[1]);
-
-    switch (c) {
-    case 'P': case 'p':
-        s_pos_target = (int32_t)v;
-        motor_start(MODE_POS);
-        printf("[位置] 目标=%ld 当前=%ld (1圈输出=720) 方向=%d\r\n",
-               (long)s_pos_target, (long)Hall_GetCount(), (int)s_pos_dir);
+    case CMD_MODE:
+        switch (c.arg) {
+        case PROTO_MODE_STOP:   motor_stop("串口停机");      break;
+        case PROTO_MODE_OPEN:   motor_start(MODE_OPENLOOP);  break;
+        case PROTO_MODE_SPEED:  motor_start(MODE_HALL);      break;
+        case PROTO_MODE_POS:    motor_start(MODE_POS);       break;
+        case PROTO_MODE_TORQUE: motor_start(MODE_TORQUE);    break;
+        default: PROTO_Event(1, "mode must be 0..4");        break;
+        }
         break;
 
-    case 'V': case 'v':
-        if (v > 0) {
-            s_spd_target = (float)v;
+    case CMD_SPEED:
+        if (c.arg > 0) {
+            s_spd_target = (float)c.arg;
         }
         motor_start(MODE_HALL);
-        printf("[速度] 目标=%ld rpm\r\n", (long)s_spd_target);
         break;
 
-    case 'R': case 'r':
-        /* 相对移动：R2 = 从当前位置再转 2 圈（电机轴） */
-        s_pos_target = Hall_GetCount()
-                     + (int32_t)v * (int32_t)(6u * MOTOR_POLE_PAIRS);
+    case CMD_POS:
+        s_pos_target = c.arg;
         motor_start(MODE_POS);
-        printf("[位置] 相对 %ld 圈 -> 目标=%ld\r\n",
-               v, (long)s_pos_target);
         break;
 
-    case 'S': case 's':
-        motor_stop("串口停机");
+    case CMD_REL:
+        s_pos_target = Hall_GetCount()
+                     + c.arg * (int32_t)(6u * MOTOR_POLE_PAIRS);
+        motor_start(MODE_POS);
         break;
 
-    case 'Z': case 'z':
+    case CMD_TORQUE: {
+        float q = (float)c.arg / 1000.0f;      /* mA -> A */
+        if (q >  TRQ_IMAX) q =  TRQ_IMAX;
+        if (q < -TRQ_IMAX) q = -TRQ_IMAX;
+        s_trq_dir    = (q >= 0.0f) ? 1 : -1;
+        s_trq_target = fabsf(q);
+        motor_start(MODE_TORQUE);
+        break;
+    }
+
+    case CMD_ZERO:
         motor_stop("清零");
         Hall_ZeroCount();
         s_pos_target = 0;
-        printf("[位置] 计数已清零\r\n");
+        PROTO_Event(0, "zeroed");
         break;
 
-    case '?':
-        printf("[状态] 模式=%d 位置=%ld 目标=%ld 转速=%.0f dir=%d duty=%.1f%%\r\n",
-               (int)g_mode, (long)Hall_GetCount(), (long)s_pos_target,
-               Hall_GetSpeedRpm(MOTOR_POLE_PAIRS), (int)Hall_GetDir(),
-               s_duty * 100.0f);
+    case CMD_RATE:
+        if (c.arg < 1)  c.arg = 1;
+        if (c.arg > 50) c.arg = 50;
+        s_tele_hz = (uint16_t)c.arg;
+        PROTO_Event(0, "rate ok");
+        break;
+
+    case CMD_QUERY:
+        s_tele_next = HAL_GetTick();           /* 立刻发一帧 */
+        break;
+
+    case CMD_STOP:
+        motor_stop("串口停机");
         break;
 
     default:
-        printf("[命令] P<count> / R<圈> / V<rpm> / S / Z / ?\r\n");
+        PROTO_Event(2, "unknown cmd");
         break;
     }
+}
+
+/* 遥测：按 s_tele_hz 的频率发一帧，全部定点整数 */
+static void task_telemetry(void)
+{
+    uint32_t now = HAL_GetTick();
+    if ((int32_t)(now - s_tele_next) < 0) {
+        return;
+    }
+    s_tele_next = now + 1000u / (s_tele_hz ? s_tele_hz : 10u);
+
+    uint16_t fl = 0;
+    if (DRV_IsFault())                    fl |= FLT_FAULT;
+    if (s_smp.vbus < VBUS_MIN_V)          fl |= FLT_UNDERVOLT;
+    if (s_smp.vbus > VBUS_MAX_V)          fl |= FLT_OVERVOLT;
+    if (s_smp.ibus > IBUS_MAX_A)          fl |= FLT_OVERCUR;
+    if (s_smp.temp_c > TEMP_MAX_C)        fl |= FLT_OVERTEMP;
+    uint8_t hr = Hall_ReadRaw();
+    if (hr == 0u || hr == 7u)             fl |= FLT_HALL_BAD;
+    (void)s_flags;
+    s_flags = fl;
+
+    PROTO_Telemetry(now,
+                    (uint8_t)g_mode,
+                    Hall_GetCount(),
+                    (int32_t)(Hall_GetSpeedRpm(MOTOR_POLE_PAIRS) * 10.0f),
+                    (int32_t)(s_smp.iout_a * 1000.0f),
+                    (int32_t)(s_smp.iout_b * 1000.0f),
+                    (int32_t)(s_smp.iout_c * 1000.0f),
+                    (int32_t)(s_smp.ibus * 1000.0f),
+                    (int32_t)(s_smp.vbus * 100.0f),
+                    (int32_t)(s_smp.temp_c * 10.0f),
+                    (uint16_t)(s_duty * 1000.0f),
+                    fl);
 }
 
 /* ==========================================================================

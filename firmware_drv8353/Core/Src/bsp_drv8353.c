@@ -37,6 +37,12 @@ static uint8_t  s_gate_on = 0;      /* 栅极是否已使能 */
 static float    s_duty   = 0.0f;
 static uint16_t s_ccr    = 0;
 
+/* 当前实际接线用的 PWM 相（已经过方向交换）。
+ * 必须有这个变量：s_step 存的是"未交换"的步号，反转时 apply_step 做了
+ * swap_ph 交换，如果 DRV_SetDuty 还按 STEP_TBL[s_step].pwm 去写，
+ * 就会写到另一相上（实测表现为反转时占空比加到"低边常通相"上）。 */
+static uint8_t  s_pwm_ph = PH_C;
+
 /* 六步换相表：pwm=走 PWM 的相，low=低边常通的相，flo=悬空的相
  * 状态序：100 -> 110 -> 010 -> 011 -> 001 -> 101 -> 100（正转） */
 static const struct { uint8_t pwm, low, flo; } STEP_TBL[6] = {
@@ -195,10 +201,20 @@ void DRV_Init(void)
     s_ccr  = 0;
     s_step = 0;
 
-    /* CC4 只用来定采样时刻，不接引脚：CCR4 放在周期中点，
-     * 此刻离开上一次开关边沿已经 25us（20kHz），振铃衰减完，
-     * 霍尔采到这里最干净。见 bsp_hall.c 的 Hall_Sample()。 */
-    TIM1->CCR4   = (TIM1->ARR + 1u) / 2u;
+    /* CC4 只用来定采样时刻，不接引脚。
+     *
+     * 位置放在 ARR-700（约周期末 88% 处），理由是低边采样：
+     *   本工程是边沿对齐 + PWM1 模式，CNT > CCR 时下桥导通。
+     *   CNT 走到 ARR-700 时，只要占空比 < 85%，三相下桥已经全部导通，
+     *   三个 2mΩ 采样电阻同时有电流 -- 这是唯一能同时采到相电流的时刻。
+     *   同时这一刻离最后一次开关边沿（CNT=CCR）至少还有 8us（85% 占空比时），
+     *   振铃已经衰减，霍尔也采在这里最干净。
+     *
+     * 这个事件同时干两件事：
+     *   1) 进 TIM1_CC 中断，先读上一轮电流结果，再启动新一轮 ADC 转换
+     *      （F4 的 ADC 规则组没有 TIM1_CH4 触发源，所以在中断里写 SWSTART）
+     *   2) 顺带把霍尔采一次，见 Hall_Sample() */
+    TIM1->CCR4   = TIM1->ARR - DRV_SAMPLE_BACK;
     TIM1->CCMR2 |= TIM_CCMR2_OC4M_0 | TIM_CCMR2_OC4M_1;   /* PWM 模式 1，只产生事件 */
     TIM1->DIER  |= TIM_DIER_CC4IE;
     HAL_NVIC_SetPriority(TIM1_CC_IRQn, 1, 0);
@@ -251,8 +267,9 @@ void DRV_SetDuty(float duty)
     if (duty > DRV_DUTY_MAX) duty = DRV_DUTY_MAX;
     s_duty = duty;
     s_ccr  = duty_to_ccr(duty);
-    /* 只更新当前走 PWM 的那一相，其余两相 CCR 保持 0 */
-    phase_ccr(STEP_TBL[s_step].pwm, s_ccr);
+    /* 只更新当前真正走 PWM 的那一相，其余两相 CCR 保持 0。
+     * 注意用 s_pwm_ph 而不是 STEP_TBL[s_step].pwm：反转时两者不是同一相。 */
+    phase_ccr(s_pwm_ph, s_ccr);
 }
 
 float DRV_GetDuty(void)
@@ -277,6 +294,7 @@ static void apply_step(uint8_t step)
     }
 
     s_step = step;
+    s_pwm_ph = pwm;
     s_ccr  = duty_to_ccr(s_duty);
 
     /* 先写占空比，再开关栅极，避免换相瞬间出毛刺 */
@@ -294,6 +312,11 @@ static void apply_step(uint8_t step)
 void DRV_ApplyStep(uint8_t step)
 {
     apply_step(step);
+}
+
+uint8_t DRV_GetStep(void)
+{
+    return s_step;
 }
 
 void DRV_SetDirection(int8_t dir)

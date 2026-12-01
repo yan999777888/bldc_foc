@@ -34,6 +34,9 @@ typedef enum {
     CMD_RATE,       /* F <hz>    遥测频率 1~50 */
     CMD_QUERY,      /* ?         立即回一帧状态 */
     CMD_STOP,       /* X         停机 */
+    CMD_DIAG,       /* D         打印一次瞬时采样（诊断采样链路） */
+    CMD_KP,         /* A <kp*1000> 电流环 Kp 在线整定 */
+    CMD_KI,         /* B <ki*1e6>  电流环 Ki 在线整定 */
     CMD_BAD
 } cmd_id_t;
 

@@ -1,10 +1,10 @@
 /**
   ******************************************************************************
   * @file    bsp_hall.c
-  * @brief   ������ȡ�����
+  * @brief   霍尔读取与测速
   *
-  * ״̬����ת����100 -> 110 -> 010 -> 011 -> 001 -> 101 -> 100
-  * ������������ֻ��һλ���ݴ��жϷ�����������Բ��Ͼ���ë�̣�ֻ����״̬��������
+  * 状态序（正转）：100 -> 110 -> 010 -> 011 -> 001 -> 101 -> 100
+  * 相邻两次跳变只变一位，据此判断方向；跳变次数对不上就是毛刺，只更新状态不计数。
   ******************************************************************************
   */
 
@@ -14,22 +14,22 @@
 
 static volatile hall_info_t s_hall;
 static volatile uint32_t    s_last_change_ms;
-static volatile uint32_t    s_last_edge_us;     /* ��һ�α����ܵı���ʱ�̣��������� */
-static volatile uint8_t     s_pend_raw;         /* ��ȷ�ϵ��µ�ƽ */
-static volatile uint8_t     s_pend_cnt;         /* ����һ�µĴ��� */
+static volatile uint32_t    s_last_edge_us;     /* 上一次被接受的边沿时刻，用于消隐 */
+static volatile uint8_t     s_pend_raw;         /* 待确认的新电平 */
+static volatile uint8_t     s_pend_cnt;         /* 连续一致的次数 */
 static uint8_t              s_inited;
 
-/* ���� 3bit -> ���ಽ���� bsp_drv8353.c �� HALL2STEP ����һ�£� */
+/* 霍尔 3bit -> 换相步（与 bsp_drv8353.c 的 HALL2STEP 必须一致） */
 static const int8_t HALL2STEP[8] = { -1, 4, 2, 3, 0, 5, 1, -1 };
 
-/* ---------------- ���ص� ---------------- */
+/* ---------------- 弱回调 ---------------- */
 
 __weak void Hall_OnEdge(uint8_t raw)
 {
     (void)raw;
 }
 
-/* ---------------- ��ʼ�� ---------------- */
+/* ---------------- 初始化 ---------------- */
 
 void Hall_Init(void)
 {
@@ -37,8 +37,8 @@ void Hall_Init(void)
 
     HALL_GPIO_CLK_ENABLE();
 
-    /* ���� EXTI��PWM �� 20kHz ����������ֱ�Ӱѱ����жϴ򱬣�ʵ��ÿ�� 2 ��Σ���
-     * �ĳ���ͨ���룬�� TIM1 �� CC4 �ж��� PWM �����е�������� Hall_Sample���� */
+    /* 不用 EXTI：PWM 的 20kHz 开关噪声会直接把边沿中断打爆（实测每秒 2 万次）。
+     * 改成普通输入，由 TIM1 的 CC4 中断在 PWM 周期中点采样（见 Hall_Sample）。 */
     gpio.Mode  = GPIO_MODE_INPUT;
     gpio.Pull  = GPIO_PULLUP;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
@@ -72,32 +72,32 @@ uint8_t Hall_ReadRaw(void)
     return (uint8_t)((a << 2) | (b << 1) | c);
 }
 
-/* ---------------- ������״̬���� ---------------- */
+/* ---------------- 采样与状态更新 ---------------- */
 
-/* ֻ�� PWM �����е���ã�TIM1 CC4 �жϣ�20kHz����
+/* 只在 PWM 周期中点调用（TIM1 CC4 中断，20kHz）。
  *
- * Ϊʲô��ô�ɣ�PWM һ�����������ϻ���ϳ� 20kHz �ļ�壬�� EXTI ץ���صĻ�
- * ÿ�����յ� 2 ����ٱ��أ�ʵ�⣩���ĳɹ̶�ʱ�̲��� + ���� N ��һ�²��ϣ�
- * ����� 150us �ͱ�����������ʵ������ 3000rpm ʱ���ȶ� 476us ���ϡ�
+ * 为什么这么干：PWM 一开，霍尔线上会耦合出 20kHz 的尖峰，用 EXTI 抓边沿的话
+ * 每秒能收到 2 万个假边沿（实测）。改成固定时刻采样 + 连续 N 次一致才认，
+ * 尖峰活不过 150us 就被丢掉，而真实换相在 3000rpm 时能稳定 476us 以上。
  *
- * ������ѡ�������е㣨CCR4 = ARR/2������ʱ����һ�ο��ر����Ѿ����� 25us��
- * �������˥���꣬�ɵ��ĵ�ƽ��ɾ��� */
-#define HALL_CONFIRM_N   3u         /* ���� 3 �Σ�Լ 150us��һ�²��� */
-#define HALL_BLANK_US    120u       /* ������Ч������С��� */
+ * 采样点选在周期中点（CCR4 = ARR/2）：此时离上一次开关边沿已经过了 25us，
+ * 振铃基本衰减完，采到的电平最干净。 */
+#define HALL_CONFIRM_N   3u         /* 连续 3 次（约 150us）一致才认 */
+#define HALL_BLANK_US    120u       /* 两次有效边沿最小间隔 */
 
 static void hall_apply(uint8_t raw, uint32_t now)
 {
     int8_t st = HALL2STEP[raw & 0x07u];
 
     if (st < 0) {
-        /* 000 / 111����������ĳ���������ߣ����������� */
+        /* 000 / 111：线序错误或某根霍尔断线，不动计数器 */
         s_hall.raw  = raw;
         s_hall.step = -1;
         return;
     }
 
     if ((uint32_t)(now - s_last_edge_us) < HALL_BLANK_US) {
-        return;                     /* ̫�ܣ���Ϊ���� */
+        return;                     /* 太密，判为干扰 */
     }
 
     uint32_t dt = now - s_hall.last_us;
@@ -114,14 +114,14 @@ static void hall_apply(uint8_t raw, uint32_t now)
             s_hall.dir = -1;
             s_hall.count--;
         } else {
-            /* ���������ϣ�ë�̣�ֻ����״̬����������������ʱ���׼ */
+            /* 跳两格以上：毛刺，只更新状态，不计数、不更新时间基准 */
             s_hall.raw  = raw;
             s_hall.step = st;
             return;
         }
     }
 
-    /* һ��ƽ�������Ƶ����ڶ��� */
+    /* 一阶平滑，抑制单周期抖动 */
     if (s_hall.period_us == 0u) {
         s_hall.period_us = dt;
     } else {
@@ -147,13 +147,13 @@ void Hall_Sample(void)
 
     uint8_t raw = Hall_ReadRaw();
 
-    if (raw == s_hall.raw) {            /* �͵�ǰ״̬һ�£������ȷ�ϼ��� */
+    if (raw == s_hall.raw) {            /* 和当前状态一致，清掉待确认计数 */
         s_pend_raw = raw;
         s_pend_cnt = 0;
         return;
     }
 
-    if (raw != s_pend_raw) {            /* �ֱ��ˣ����¿�ʼȷ�� */
+    if (raw != s_pend_raw) {            /* 又变了，重新开始确认 */
         s_pend_raw = raw;
         s_pend_cnt = 0;
         return;
@@ -168,13 +168,13 @@ void Hall_Sample(void)
     }
 }
 
-/* 1ms ���ף�CC4 �ж���һû����������Ҳ���� 1kHz �ɵ������ٹ��ã� */
+/* 1ms 兜底：CC4 中断万一没起来，这里也能以 1kHz 采到（低速够用） */
 void Hall_PollUpdate(void)
 {
     Hall_Sample();
 }
 
-/* ---------------- ��ѯ ---------------- */
+/* ---------------- 查询 ---------------- */
 
 void Hall_GetCopy(hall_info_t *out)
 {
@@ -186,7 +186,7 @@ void Hall_GetCopy(hall_info_t *out)
 float Hall_GetElecFreqHz(void)
 {
     uint32_t p = s_hall.period_us;
-    /* ���ڶ̵� 150us ���£�>1.1 ��ת��һ���Ǹ��ţ������� */
+    /* 周期短到 150us 以下（>1.1 万转）一定是干扰，不当真 */
     if (p < 150u) return 0.0f;
     return 1000000.0f / (6.0f * (float)p);
 }
@@ -194,9 +194,9 @@ float Hall_GetElecFreqHz(void)
 float Hall_GetSpeedRpm(uint8_t pole_pairs)
 {
     uint32_t p = s_hall.period_us;
-    /* ���ڶ̵� 150us ���£�>1.1 ��ת��һ���Ǹ��ţ�ֱ�ӱ� 0������ʾ����ת */
+    /* 周期短到 150us 以下（>1.1 万转）一定是干扰，直接报 0，别显示三万转 */
     if (pole_pairs == 0u || p < 150u) return 0.0f;
-    /* 300ms û���±��ؾ͵�����ͣת�������һֱ��ʾ��һ�ε�ת�� */
+    /* 300ms 没有新边沿就当作已停转，否则会一直显示上一次的转速 */
     if (Hall_IsStalled(300u)) return 0.0f;
     return 60000000.0f / ((float)p * 6.0f * (float)pole_pairs);
 }
@@ -211,8 +211,8 @@ float Hall_GetElecAngleDeg(void)
 void Hall_Reset(void)
 {
     __disable_irq();
-    /* ע�⣺���ﲻ�� count -- λ�ÿ���Ҫ�þ���λ�ã�
-     * ÿ����ͣ������Ļ�λ�þͶ��ˡ��������� Hall_ZeroCount()�� */
+    /* 注意：这里不清 count -- 位置控制要用绝对位置，
+     * 每次启停都清零的话位置就丢了。清零请用 Hall_ZeroCount()。 */
     s_hall.edges    = 0;
     s_hall.period_us = 0;
     s_hall.dir      = 0;

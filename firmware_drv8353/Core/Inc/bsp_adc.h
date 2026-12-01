@@ -1,7 +1,17 @@
 /**
   ******************************************************************************
   * @file    bsp_adc.h
-  * @brief   ���ʰ���·ģ�����ɼ���ADC1 + DMA ѭ����
+  * @brief   功率板模拟量采集（双 ADC：电流同步采样 + 慢量连续扫描）
+  *
+  * 为什么拆成两片 ADC：
+  *   三相电流要做电流环，必须和 PWM 同步、每个周期都采；
+  *   母线电压/母线电流/温度变化慢，采样时间长（NTC 要 480 周期），
+  *   两者塞进同一个序列的话一轮要 160us 以上，根本跟不上 20kHz 的 PWM。
+  *   所以：
+  *     ADC1 = 三相电流 + VREFINT，由 TIM1_CC4 触发（每周期一次，约 18us）；
+  *     ADC2 = 母线电流 / 母线电压 / NTC，连续扫描（约 30kHz 一轮）。
+  *   VREFINT 必须放 ADC1：F407 的 VREFINT 只内部连到 ADC1_IN17，
+  *   ADC2/ADC3 的通道 17 是悬空的，读出来是噪声。
   ******************************************************************************
   */
 
@@ -10,26 +20,51 @@
 
 #include "bsp_pinmap.h"
 
+/* 快通道（ADC1 规则组）里的排列顺序，必须和 ADC_Init 的 rank 一致 */
+#define ADC_CUR_IOUTA     0
+#define ADC_CUR_IOUTB     1
+#define ADC_CUR_IOUTC     2
+#define ADC_CUR_VREF      3
+#define ADC_CUR_NUM       4
+
+/* 慢通道（ADC2 规则组）里的排列顺序 */
+#define ADC_SLOW_CBUS     0
+#define ADC_SLOW_VBUS     1
+#define ADC_SLOW_NTC      2
+#define ADC_SLOW_NUM      3
+
 typedef struct {
-    uint16_t raw[ADC_CH_NUM];
-    float    iout_a;        /* A���ѿ���� */
+    uint16_t raw[ADC_CH_NUM];   /* 下标仍按 bsp_pinmap.h 的 ADC_IDX_xxx */
+    float    iout_a;        /* A，已扣零点，50ms 低通（显示/保护用） */
     float    iout_b;
     float    iout_c;
-    float    ibus;          /* A������ */
+    float    ibus;          /* A，单向 */
     float    vbus;          /* V */
-    float    temp_c;        /* ���϶� */
-    uint8_t  offset_ok;     /* ����Ƿ��ѱ궨 */
+    float    temp_c;        /* 摄氏度 */
+    uint8_t  offset_ok;     /* 零点是否已标定 */
 } drv_sample_t;
 
 void  ADC_Init(void);
 
-/* ͣ��״̬�µ��ã��� n ����ƽ������Ϊ���������㣨���� VREF/2 �� 1.65V�� */
+/* 停机状态下调用：采 n 次求平均，作为三相电流零点（理论 VREF/2 ≈ 1.65V） */
 void  ADC_CalibrateOffset(uint16_t n);
 
-/* ȡһ�������������ڲ��� DMA ���岢���㣩 */
+/* 取一份最新样本（含 50ms 低通，用于显示与慢速保护） */
 void  ADC_GetSample(drv_sample_t *out);
 
-/* ʵ�� VDDA�����ڲ� VREFINT ���ƣ��������˶� ADC �ο���ѹ�Ƿ�ƫ������ 3.3V */
+/* 启动一次快通道（三相电流 + VREFINT）转换。
+ * 必须在 TIM1_CC4 中断里、且在本周期数据读完之后调用。 */
+void  ADC_StartFastScan(void);
+
+/* 三相电流瞬时值（未滤波），供 20kHz 电流环使用。
+ * 返回 1 表示数据可用；返回 0 表示零点未标定，或三相之和明显不自洽
+ * （说明读到了被本轮转换半覆盖的缓冲）。 */
+uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic);
+
+/* 只读原始码，供标定/诊断 */
+void  ADC_GetRawCodes(uint16_t *cur, uint16_t *slow);
+
+/* 实测 VDDA（由内部 VREFINT 反推），用来核对 ADC 参考电压是否偏离名义 3.3V */
 float ADC_GetVdda(void);
 
 #endif /* __BSP_ADC_H */

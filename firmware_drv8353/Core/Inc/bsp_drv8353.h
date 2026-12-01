@@ -12,7 +12,8 @@
 
 #define DRV_PWM_FREQ_HZ        20000u   /* 板子标称 10k~40k，取 20k */
 #define DRV_DEAD_TIME_NS       500u     /* 6xPWM 模式死区由 MCU 自己插 */
-#define DRV_DUTY_MAX           0.95f    /* 留 5% 余量，方便观测 */
+#define DRV_DUTY_MAX           0.85f    /* 上限 85%：再高就没有低边采样窗口了 */
+#define DRV_SAMPLE_BACK        700u     /* CC4 距周期结束的计数，采样点 = ARR-700 */
 
 /* 三相编号 */
 #define PH_A                   0u
@@ -36,6 +37,7 @@ float   DRV_GetDuty(void);
 /* 六步换相：step = 0~5（开环用），hall = 3bit 霍尔原始值（闭环用） */
 void    DRV_ApplyStep(uint8_t step);
 void    DRV_ApplyHall(uint8_t hall_raw);
+uint8_t DRV_GetStep(void);      /* 当前步号 0~5，诊断用 */
 
 /* 方向：+1 正转，-1 反转。
  * 实现等价于"同时交换两根相线和两根霍尔线"，换相表不用改。 */

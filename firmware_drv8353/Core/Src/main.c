@@ -23,6 +23,7 @@
 #include "bsp_adc.h"
 #include "bsp_uart.h"
 #include "bsp_proto.h"
+#include "bsp_ctrl.h"
 
 #include <stdio.h>
 #include <math.h>
@@ -73,13 +74,27 @@
 #define POS_DUTY_MAX            0.50f   /* 位置模式占空比上限 */
 #define POS_DEADBAND            3       /* 到位判定：±3 count（约 1/8 圈） */
 
-/* 力矩（电流）环。反馈是相电流绝对值最大者。
- * 注意：当前相电流经过 50ms 低通，所以这个环带宽只有几赫兹，
- * 只能做"加载/保压/限扭"，不能当高性能转矩环用。FOC 之后替换。 */
-#define TRQ_KP                  0.02f   /* 每安培误差给多少占空比 */
-#define TRQ_KI                  0.0006f /* 积分，1kHz */
+/* 力矩（电流）环。反馈是三相电流绝对值最大者（六步换相下任何时刻只有两相导通）。
+ *
+ * 与旧版的区别：
+ *   旧版跑在 1kHz 任务里、反馈是 50ms 低通的相电流 -> 带宽只有几赫兹；
+ *   现在跑在 TIM1_CC4 中断里（20kHz）、反馈是 PWM 同步采到的瞬时电流，
+ *   带宽提到 100Hz 量级，能真正做"恒转矩/恒拉力"。
+ *
+ * 参数含义：误差单位是 A，输出是占空比。
+ *   稳态关系 duty ≈ I*R/Vbus = I*0.4/24 = 0.0167 per A，
+ *   所以 Kp 取 0.04 时，1A 误差给出 4% 占空比，约 2.4 倍于稳态需求。
+ * 串口可以在线调：A<kp*1000>  B<ki*1e6>，例如 A40 B600。 */
+#define TRQ_KP                  0.04f   /* 每安培误差给多少占空比 */
+#define TRQ_KI                  0.0006f /* 积分，20kHz 每拍 */
 #define TRQ_DUTY_MAX            0.45f
-#define TRQ_IMAX                20.0f   /* 目标电流上限 */
+#define TRQ_IMAX                15.0f   /* 目标电流上限（电机额定 20A，先留余量） */
+#define TRQ_SLEW                0.002f  /* 每拍最多变化多少占空比（20kHz -> 40/s） */
+#define TRQ_HARD_MUL            1.5f    /* 瞬时电流超过 1.5 倍上限直接关占空比 */
+
+/* 中断里的硬件级过流保护：三相瞬时值任一超过它，立刻关管。
+ * 1kHz 的软件保护用的是 50ms 低通值，等它反应过来绕组已经烧了。 */
+#define IPHASE_HARD_A           30.0f
 
 /* ==========================================================================
  *                              内部变量
@@ -113,6 +128,12 @@ static uint8_t   s_pos_braking  = 0;    /* 1 = 到位刹车中，暂停换相 */
 static float     s_trq_target   = 0.0f; /* 力矩模式目标相电流 A */
 static float     s_trq_int      = 0.0f; /* 力矩环积分 */
 static int8_t    s_trq_dir      = 1;    /* 力矩模式方向 */
+/* 电流环增益做成变量，串口 A/B 可以在线整定，不用每次改代码重编译 */
+static float     s_trq_kp       = TRQ_KP;
+static float     s_trq_ki       = TRQ_KI;
+static volatile uint8_t s_oc_fast = 0;  /* 中断里发现瞬时过流，等主循环处理 */
+static volatile float   s_ipk     = 0.0f;  /* 相电流峰值保持（约 50ms 衰减） */
+static volatile float   s_i_pub[3];     /* 中断发布的瞬时三相电流，主循环读这个 */
 static uint16_t  s_flags        = 0;    /* 故障位 */
 static uint16_t  s_tele_hz      = 10;   /* 遥测频率 */
 static uint32_t  s_tele_next    = 0;
@@ -141,7 +162,6 @@ static void motor_stop(const char *why);
 static void task_1ms(void);
 static void task_report(void);
 static void task_position(void);
-static void task_torque(void);
 static void task_cmd(void);
 static void task_telemetry(void);
 
@@ -365,50 +385,136 @@ static void task_position(void)
 }
 
 /* 力矩（电流）环：把相电流推到目标值。
- * 反馈取三相绝对值最大者（六步换相下任何时刻只有两相导通）。 */
-static void task_torque(void)
+ * 由 MOTOR_FastTick() 在 TIM1_CC4 中断里以 20kHz 调用，
+ * 传入的是 PWM 同步采样得到的瞬时三相电流。 */
+static void ctrl_current(const float i[3], uint8_t ok)
 {
-    float ia = fabsf(s_smp.iout_a);
-    float ib = fabsf(s_smp.iout_b);
-    float ic = fabsf(s_smp.iout_c);
-    float imax = ia > ib ? ia : ib;
-    if (ic > imax) imax = ic;
+    if (!ok || !DRV_IsEnabled()) {
+        s_trq_int = 0.0f;
+        if (s_duty > 0.0f) {
+            s_duty = 0.0f;
+            DRV_SetDuty(0.0f);
+        }
+        return;
+    }
+
+    float imax = fabsf(i[0]);
+    if (fabsf(i[1]) > imax) imax = fabsf(i[1]);
+    if (fabsf(i[2]) > imax) imax = fabsf(i[2]);
+
+    /* 硬限：读数明显超出上限就直接关，别让积分去追 */
+    if (imax > TRQ_IMAX * TRQ_HARD_MUL) {
+        s_trq_int = 0.0f;
+        s_duty    = 0.0f;
+        DRV_SetDuty(0.0f);
+        return;
+    }
 
     float err = s_trq_target - imax;
 
-    s_trq_int += TRQ_KI * err;
-    if (s_trq_int < 0.0f)        s_trq_int = 0.0f;
-    if (s_trq_int > TRQ_DUTY_MAX) s_trq_int = TRQ_DUTY_MAX;
+    /* 先算"想要的输出"，再做三重限幅（绝对上下限 + 每拍速率），
+     * 最后统一做抗积分饱和。 */
+    float d_raw = s_trq_int + s_trq_kp * err;
+    float d = d_raw;
 
-    float d = s_trq_int + TRQ_KP * err;
-    if (d < 0.0f)        d = 0.0f;
     if (d > TRQ_DUTY_MAX) d = TRQ_DUTY_MAX;
+    if (d < 0.0f)         d = 0.0f;
 
-    if (d > s_duty + 0.002f) d = s_duty + 0.002f;
-    if (d < s_duty - 0.004f) d = s_duty - 0.004f;
+    /* 每拍最多变化 TRQ_SLEW（20kHz 下相当于 40/s），
+     * 避免一条阶跃指令直接把占空比从 0 顶到 45% */
+    if (d > s_duty + TRQ_SLEW) d = s_duty + TRQ_SLEW;
+    if (d < s_duty - TRQ_SLEW) d = s_duty - TRQ_SLEW;
+
+    if (d != d_raw) {
+        /* 输出被削过 -> 把积分反算回"刚好能产生 d"的值。
+         * 不做这一步的话，起步时 P 项一直顶在限幅上，积分会一路堆到最大值，
+         * 电流冲过目标之后要很久才退出来（会直接顶到过流保护）。 */
+        s_trq_int = d - s_trq_kp * err;
+        if (s_trq_int < 0.0f)         s_trq_int = 0.0f;
+        if (s_trq_int > TRQ_DUTY_MAX) s_trq_int = TRQ_DUTY_MAX;
+    } else {
+        s_trq_int += s_trq_ki * err;
+        if (s_trq_int < 0.0f)         s_trq_int = 0.0f;
+        if (s_trq_int > TRQ_DUTY_MAX) s_trq_int = TRQ_DUTY_MAX;
+    }
 
     s_duty        = d;
     s_duty_target = d;
     DRV_SetDuty(d);
 }
 
+/* ==========================================================================
+ *  20kHz 快节拍：由 TIM1_CC4 中断调用（PWM 周期末的采样窗口内）
+ *
+ *  这里是 ADC 的主导者：先读上一轮转换结果，用完再启动下一轮，
+ *  所以中断里看到的永远是完整的一轮数据，不存在"读到一半被覆盖"。
+ * ========================================================================== */
+void MOTOR_FastTick(void)
+{
+    float i[3];
+    uint8_t ok;
+
+    ok = ADC_GetPhaseCurrents(&i[0], &i[1], &i[2]);
+
+    /* 发布快照 + 峰值保持，供主循环显示与保护使用。
+     * 为什么不让主循环自己去读 ADC 缓冲：主循环随时可能读到"正在被转换覆盖"
+     * 的半更新数据，而且和中断抢同一份缓存。这里统一由中断发布，最干净。 */
+    if (ok) {
+        float m = fabsf(i[0]);
+        if (fabsf(i[1]) > m) m = fabsf(i[1]);
+        if (fabsf(i[2]) > m) m = fabsf(i[2]);
+
+        s_i_pub[0] = i[0];
+        s_i_pub[1] = i[1];
+        s_i_pub[2] = i[2];
+
+        /* 峰值保持，0.999 每拍衰减 -> 约 50ms 落回 */
+        if (m > s_ipk) {
+            s_ipk = m;
+        } else {
+            s_ipk *= 0.999f;
+        }
+
+        /* 硬件级过流：只在运行态判，超了立刻关管，故障留给 1kHz 任务去报 */
+        if (g_mode != MODE_STOP && m > IPHASE_HARD_A) {
+            DRV_Coast();
+            s_oc_fast = 1;
+        }
+    } else {
+        s_i_pub[0] = s_i_pub[1] = s_i_pub[2] = 0.0f;
+    }
+
+    Hall_Sample();                  /* 霍尔状态机（20kHz 采样 + 连续确认） */
+
+    if (g_mode == MODE_TORQUE) {
+        ctrl_current(i, ok);
+    }
+
+    /* 本周期数据已经全部用完，最后才启动下一轮转换。
+     * 这样中断里读到的永远是"上一次转换的完整结果"，不存在半更新。 */
+    ADC_StartFastScan();
+}
+
 static void task_1ms(void)
 {
     ADC_GetSample(&s_smp);
-    Hall_PollUpdate();          /* EXTI 兜底：1ms 也能抓到边沿，低速时够用 */
+
+    /* 霍尔不再在这里轮询。
+     * 20kHz 的 TIM1_CC4 中断已经把 Hall_Sample() 跑满了，
+     * 再从主循环插一次会和中断抢同一套状态机（s_pend_cnt / s_hall 会被踩）。 */
 
     /* ---- 软件保护：任何一条触发都立刻停机 ---- */
     if (g_mode != MODE_STOP) {
+        if (s_oc_fast)              { s_oc_fast = 0; motor_stop("瞬时过流(中断级)"); return; }
         if (DRV_IsFault())          { motor_stop("FAULT 拉低");   return; }
         if (s_smp.vbus > VBUS_MAX_V){ motor_stop("母线过压");     return; }
         if (s_smp.vbus < VBUS_MIN_V){ motor_stop("母线欠压");     return; }
         if (s_smp.ibus > IBUS_MAX_A){ motor_stop("母线过流");     return; }
         if (s_smp.temp_c > TEMP_MAX_C){ motor_stop("功率板过温"); return; }
-        /* 相电流单独限：开环固定占空比时堵转会持续十几安，
-         * 母线电流不超标但绕组在干烧，必须单独看 */
-        if (fabsf(s_smp.iout_a) > IPHASE_MAX_A ||
-            fabsf(s_smp.iout_b) > IPHASE_MAX_A ||
-            fabsf(s_smp.iout_c) > IPHASE_MAX_A) {
+        /* 相电流用中断发布的峰值保持值判：六步换相下每相电流是交变的，
+         * 50ms 低通的平均值接近 0，拿它做保护等于没有保护。 */
+        if (s_ipk > IPHASE_MAX_A) {
+            s_ipk = 0.0f;
             motor_stop("相电流过大(疑似堵转)");
             return;
         }
@@ -427,7 +533,8 @@ static void task_1ms(void)
     }
 
     if (g_mode == MODE_TORQUE) {
-        task_torque();
+        /* 力矩环跑在 20kHz 的 TIM1_CC4 中断里（见 MOTOR_FastTick），
+         * 这里直接返回：绝对不能掉到下面的速度环/软起动去改占空比。 */
         return;
     }
 
@@ -485,6 +592,21 @@ static void motor_start(mode_e m)
 {
     uint8_t raw;
 
+    /* 先置 STOP 再判断。
+     * 两个原因：
+     *   1) 20kHz 的电流环在中断里跑，如果 g_mode 还停在 MODE_TORQUE，
+     *      标定期间它会按旧目标往占空比上顶，把零点标成"有电流"的状态；
+     *   2) 任何一条检查没过就直接返回，此时绝不能还按旧模式继续跑。 */
+    g_mode        = MODE_STOP;
+    s_duty        = 0.0f;
+    s_duty_target = 0.0f;
+    s_trq_int     = 0.0f;
+    s_pos_braking = 0;
+    s_oc_fast     = 0;
+    s_ipk         = 0.0f;
+    DRV_SetDuty(0.0f);
+    DRV_Coast();
+
     ADC_GetSample(&s_smp);
 
     if (DRV_IsFault()) {
@@ -498,7 +620,8 @@ static void motor_start(mode_e m)
     }
 
     raw = Hall_ReadRaw();
-    if (m == MODE_HALL && (raw == 0u || raw == 7u)) {
+    /* 霍尔闭环 / 位置 / 力矩都要靠霍尔换相，非法状态直接拒绝启动 */
+    if (m != MODE_OPENLOOP && (raw == 0u || raw == 7u)) {
         printf("[启动失败] 霍尔状态非法 %u%u%u, 检查霍尔供电/上拉/线序\r\n",
                (raw >> 2) & 1u, (raw >> 1) & 1u, raw & 1u);
         return;
@@ -587,6 +710,8 @@ static void motor_stop(const char *why)
     g_mode = MODE_STOP;
     s_duty = 0.0f;
     s_duty_target = 0.0f;
+    s_trq_int = 0.0f;
+    s_pos_braking = 0;
     DRV_Disable();                  /* 先关管，再断 EN */
 
     /* 停机顺便把霍尔计数器清零：这样"按 KEY2 -> 手转一圈 -> 读 E"就是
@@ -664,6 +789,19 @@ static void btn_scan(void)
  *                             1Hz 数据打印
  * ========================================================================== */
 
+/* 取一次瞬时相电流；驱动器没使能时返回全 0。
+ * 数据来自中断发布的快照，主循环不直接读 ADC 缓冲，避免抢同一份缓存。 */
+static void read_currents_now(float *ia, float *ib, float *ic)
+{
+    if (!DRV_IsEnabled()) {
+        *ia = *ib = *ic = 0.0f;
+        return;
+    }
+    *ia = s_i_pub[0];
+    *ib = s_i_pub[1];
+    *ic = s_i_pub[2];
+}
+
 static void task_report(void)
 {
     hall_info_t h;
@@ -692,10 +830,12 @@ static void task_report(void)
      * 这时读到的相电流是悬空噪声（实测能跳到 ±5A），不具备任何意义。
      * 直接打印 --- 比打一堆假数字更不容易误导。 */
     if (DRV_IsEnabled()) {
+        float ia, ib, ic;
+        read_currents_now(&ia, &ib, &ic);
         printf("VBUS=%5.2fV IBUS=%5.2fA NTC=%5.1fC | IA=%6.2f IB=%6.2f IC=%6.2f | "
                "HALL=%u%u%u 实时=%u%u%u E=%lu dir=%+d rpm=%6.1f duty=%3.0f%%%s%s%s\r\n",
                s_smp.vbus, s_smp.ibus, s_smp.temp_c,
-               s_smp.iout_a, s_smp.iout_b, s_smp.iout_c,
+               ia, ib, ic,
                (h.raw >> 2) & 1u, (h.raw >> 1) & 1u, h.raw & 1u,
                (live >> 2) & 1u, (live >> 1) & 1u, live & 1u,
                (unsigned long)h.edges,
@@ -749,7 +889,11 @@ static void task_cmd(void)
         if (c.arg > 0) {
             s_spd_target = (float)c.arg;
         }
-        motor_start(MODE_HALL);
+        if (g_mode == MODE_HALL) {
+            /* 已在速度模式：只改目标，不重启（重启会重新标定 + 重走软起动） */
+        } else {
+            motor_start(MODE_HALL);
+        }
         break;
 
     case CMD_POS:
@@ -767,11 +911,54 @@ static void task_cmd(void)
         float q = (float)c.arg / 1000.0f;      /* mA -> A */
         if (q >  TRQ_IMAX) q =  TRQ_IMAX;
         if (q < -TRQ_IMAX) q = -TRQ_IMAX;
-        s_trq_dir    = (q >= 0.0f) ? 1 : -1;
+
+        int8_t dir = (q >= 0.0f) ? 1 : -1;
         s_trq_target = fabsf(q);
-        motor_start(MODE_TORQUE);
+
+        if (g_mode == MODE_TORQUE) {
+            /* 已经在力矩模式：只改目标，不重新走 motor_start。
+             * motor_start 里要重新标定零点（100ms），会把已经建起来的电流打断。 */
+            if (dir != s_trq_dir) {
+                s_trq_dir = dir;
+                DRV_SetDirection(dir);
+                s_trq_int = 0.0f;
+            }
+        } else {
+            s_trq_dir = dir;
+            motor_start(MODE_TORQUE);
+        }
         break;
     }
+
+    case CMD_DIAG: {
+        float i[3];
+        uint16_t cur[ADC_CUR_NUM], slow[ADC_SLOW_NUM];
+        read_currents_now(&i[0], &i[1], &i[2]);
+        ADC_GetRawCodes(cur, slow);
+        printf("[诊断] 电流有效=%u  I=%d/%d/%d mA  峰值=%dmA\r\n",
+               (unsigned)DRV_IsEnabled(),
+               (int)(i[0] * 1000.0f), (int)(i[1] * 1000.0f), (int)(i[2] * 1000.0f),
+               (int)(s_ipk * 1000.0f));
+        printf("[诊断] 原始码 IA=%u IB=%u IC=%u VREF=%u | CBUS=%u VBUS=%u NTC=%u | step=%u\r\n",
+               cur[ADC_CUR_IOUTA], cur[ADC_CUR_IOUTB], cur[ADC_CUR_IOUTC], cur[ADC_CUR_VREF],
+               slow[ADC_SLOW_CBUS], slow[ADC_SLOW_VBUS], slow[ADC_SLOW_NTC],
+               (unsigned)DRV_GetStep());
+        break;
+    }
+
+    case CMD_KP:
+        if (c.arg < 1)   c.arg = 1;
+        if (c.arg > 500) c.arg = 500;
+        s_trq_kp = (float)c.arg / 1000.0f;
+        printf("[整定] Kp=%d/1000\r\n", (int)c.arg);
+        break;
+
+    case CMD_KI:
+        if (c.arg < 1)    c.arg = 1;
+        if (c.arg > 5000) c.arg = 5000;
+        s_trq_ki = (float)c.arg / 1000000.0f;
+        printf("[整定] Ki=%d/1000000\r\n", (int)c.arg);
+        break;
 
     case CMD_ZERO:
         motor_stop("清零");
@@ -821,13 +1008,16 @@ static void task_telemetry(void)
     (void)s_flags;
     s_flags = fl;
 
+    float ia, ib, ic;
+    read_currents_now(&ia, &ib, &ic);
+
     PROTO_Telemetry(now,
                     (uint8_t)g_mode,
                     Hall_GetCount(),
                     (int32_t)(Hall_GetSpeedRpm(MOTOR_POLE_PAIRS) * 10.0f),
-                    (int32_t)(s_smp.iout_a * 1000.0f),
-                    (int32_t)(s_smp.iout_b * 1000.0f),
-                    (int32_t)(s_smp.iout_c * 1000.0f),
+                    (int32_t)(ia * 1000.0f),
+                    (int32_t)(ib * 1000.0f),
+                    (int32_t)(ic * 1000.0f),
                     (int32_t)(s_smp.ibus * 1000.0f),
                     (int32_t)(s_smp.vbus * 100.0f),
                     (int32_t)(s_smp.temp_c * 10.0f),

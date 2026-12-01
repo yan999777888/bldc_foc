@@ -42,6 +42,9 @@ proto_cmd_t PROTO_Poll(void)
     case 'Z': case 'z': c.id = CMD_ZERO;   c.arg = 0; break;
     case 'F': case 'f': c.id = CMD_RATE;   c.arg = v; break;
     case 'M': case 'm': c.id = CMD_MODE;   c.arg = v; break;
+    case 'A': case 'a': c.id = CMD_KP;     c.arg = v; break;
+    case 'B': case 'b': c.id = CMD_KI;     c.arg = v; break;
+    case 'D': case 'd': c.id = CMD_DIAG;   c.arg = 0; break;
     case '?':           c.id = CMD_QUERY;  c.arg = 0; break;
     default:            c.id = CMD_BAD;    c.arg = 0; break;
     }

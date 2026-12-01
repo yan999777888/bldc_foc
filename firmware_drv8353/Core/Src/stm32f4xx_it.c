@@ -22,6 +22,7 @@
 #include "stm32f4xx_it.h"
 #include "bsp_hall.h"
 #include "bsp_uart.h"
+#include "bsp_ctrl.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 /* USER CODE END Includes */
@@ -203,15 +204,18 @@ void SysTick_Handler(void)
 /* USER CODE BEGIN 1 */
 
 /**
-  * @brief  TIM1 捕获/比较中断：只用 CC4 做"周期中点采样"的定时
-  * @note   霍尔不再走 EXTI -- PWM 的 20kHz 开关噪声会把边沿中断打爆
-  *         （实测每秒 2 万个假边沿）。CC4 在周期中点触发，采到的电平最干净。
+  * @brief  TIM1 捕获/比较中断：CC4 定为 PWM 周期末的采样时刻
+  * @note   两件事都由这个事件触发：
+  *           1) 硬件触发 ADC1 采三相电流（ADC 配置见 bsp_adc.c）
+  *           2) 进本中断跑霍尔状态机 + 20kHz 电流环（MOTOR_FastTick）
+  *         霍尔不用 EXTI 的原因：PWM 的 20kHz 开关噪声会把边沿中断打爆
+  *         （实测每秒 2 万个假边沿），改成固定时刻采样就干净了。
   */
 void TIM1_CC_IRQHandler(void)
 {
   if (TIM1->SR & TIM_SR_CC4IF) {
     TIM1->SR = ~TIM_SR_CC4IF;
-    Hall_Sample();
+    MOTOR_FastTick();
   }
 }
 

@@ -186,16 +186,23 @@ class MotorGUI(tk.Tk):
         ttk.Button(box, text="发送", width=6,
                    command=lambda: self.send(f"V{self._int(self.ent_speed)}")).pack(side="left", padx=4)
 
-        # 位置
-        box = ttk.LabelFrame(left, text="位置 (count, 1圈=24)", padding=6)
+        # 位置：绝对(count) 与 相对(圈) 分开，避免把 count 当成圈数发出去
+        box = ttk.LabelFrame(left, text="位置", padding=6)
         box.pack(fill="x", pady=(0, 8))
-        self.ent_pos = ttk.Entry(box, width=10)
+
+        ttk.Label(box, text="绝对 count").grid(row=0, column=0, sticky="w")
+        self.ent_pos = ttk.Entry(box, width=8)
         self.ent_pos.insert(0, "24")
-        self.ent_pos.pack(side="left")
-        ttk.Button(box, text="绝对", width=6,
-                   command=lambda: self.send(f"P{self._int(self.ent_pos)}")).pack(side="left", padx=3)
-        ttk.Button(box, text="相对圈", width=7,
-                   command=lambda: self.send(f"R{self._int(self.ent_pos)}")).pack(side="left")
+        self.ent_pos.grid(row=0, column=1, padx=3, pady=2)
+        ttk.Button(box, text="走", width=4,
+                   command=lambda: self.send(f"P{self._int(self.ent_pos)}")).grid(row=0, column=2)
+
+        ttk.Label(box, text="相对 圈").grid(row=1, column=0, sticky="w")
+        self.ent_rev = ttk.Entry(box, width=8)
+        self.ent_rev.insert(0, "1")
+        self.ent_rev.grid(row=1, column=1, padx=3, pady=2)
+        ttk.Button(box, text="走", width=4,
+                   command=lambda: self.send(f"R{self._int(self.ent_rev)}")).grid(row=1, column=2)
 
         # 力矩
         box = ttk.LabelFrame(left, text="力矩 / 相电流 (mA)", padding=6)
@@ -326,6 +333,10 @@ class MotorGUI(tk.Tk):
                     self.log("连接已断开")
                 elif kind == "error":
                     self.log(payload)
+                    self.worker = None
+                    self.btn_conn.config(text="连接")
+                    self.conn_var.set("未连接")
+                    self.led.itemconfig(self.led_id, fill="#888")
         except queue.Empty:
             pass
         self.after(50, self._poll_queue)

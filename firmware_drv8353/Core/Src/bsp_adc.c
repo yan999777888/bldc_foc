@@ -66,6 +66,12 @@ static float s_cur_last[3];
 
 #define ADC_VREF_NOMINAL 3.3f
 #define R_SHUNT_OHM     0.002f
+/* ★★★ 改了板上的 GAIN 跳线电阻，必须同步改这里 ★★★
+ * 板上现状：R47 = 0 欧接 AGND          ->  5 V/V（量程 +-165A，81mA/LSB）
+ * 拆 R47、R43 不装（GAIN 悬空 >500k）  -> 20 V/V（量程 +-41A，20mA/LSB）★推荐
+ * 装 R43 = 0 欧接 DVDD                -> 40 V/V（量程 +-20.6A，5mA/LSB）
+ * 依据 TI DRV835x 数据手册 Figure 8-25 的四级输入表。
+ * 忘记改这里的后果：电流读数会差 4 倍或 8 倍，而且看起来"很合理"。 */
 #define GAIN_PHASE      5.0f
 #define GAIN_BUS        20.0f
 #define AMP_PER_V_PHASE (1.0f / (R_SHUNT_OHM * GAIN_PHASE))   /* 100 A/V */

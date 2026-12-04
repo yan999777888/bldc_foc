@@ -64,10 +64,14 @@ static uint8_t s_lpf_init = 0;
 /* 最近一次自洽的三相电流，读缓冲失败时沿用它 */
 static float s_cur_last[3];
 
-/* 标定结果的可信度。spread = 标定期间每相原始码的峰峰值（计数）。
- * 放大器正常建立时只有几个计数；输入悬空或没建立时会是几十上百。 */
+/* 标定结果的统计量。
+ *   spread = 标定期间每相原始码的峰峰值（计数）
+ *   sigma  = 标准差（计数），衡量噪声大小
+ * 实测：本板 5V/V 档 spread≈150、sigma≈50 属正常水平，不是故障。 */
 static uint16_t s_cal_spread[3];
+static uint16_t s_cal_sigma[3];
 static uint8_t  s_cal_plausible = 0;
+static uint8_t  s_cal_rail = 0;      /* 标定期间有多少拍被判为贴轨 */
 
 #define ADC_VREF_NOMINAL 3.3f
 #define R_SHUNT_OHM     0.002f
@@ -88,14 +92,28 @@ static uint8_t  s_cal_plausible = 0;
 #define NTC_R25_OHM     10000.0f
 #define NTC_B           3950.0f
 
-/* 三相之和超过这个值就认为读到了"半更新"的缓冲（正常应≈0） */
-#define ADC_SUM_SANITY_A  25.0f
+/* 三相之和超过这个值就认为读数不自洽。
+ *
+ * 原来定 25A 是为了抓"半更新缓冲"。改成原子快照后半更新已经不可能发生，
+ * 而实测本板噪声下三相之和的峰峰值就有 17.6A（221 计数），
+ * 25A 只剩 1.4 倍余量，一有波动就会误判成无效 -> 电流环拿不到数据。
+ * 放宽到 60A：真出现半更新时三相之和会差出上百安，仍然抓得住。 */
+#define ADC_SUM_SANITY_A  60.0f
 
-/* 标定可信度：
- *   1) 三相放大器输出的是同一个参考的中点，原始码应当彼此接近。
- *      某一拍三路互相差很多，说明读到的是悬空/半更新数据，丢弃。
- *   2) 有效样本不足一半，就认为零点不可信。 */
-#define ADC_CAL_MAX_SPREAD  64u      /* 单拍三相原始码允许的最大差值（计数） */
+/* 标定可信度。
+ *
+ * 第一版是按"单拍三相原始码互相接近"筛的（阈值 64 计数）。
+ * 上机实测证明这个思路是错的：三相零点 1.631/1.650/1.639V 完全正常，
+ * 但单相噪声峰峰值就有 154 计数（5V/V 档下相当于 12A），
+ * 20 拍里 17 拍被判废 -> 标定不可信 -> 拒绝启动，等于把好硬件拦在门外。
+ *
+ * 改成按绝对电平筛：只丢"接近轨"的样本。
+ * 接近 0   = 放大器没工作（EN=0 睡眠态）；
+ * 接近满量程 = 输入被拉到轨或断线。
+ * 这两种才是真故障，而噪声是叠加在正常电平上的，不该被当成故障。
+ * 噪声本身改用统计量（标准差）上报，由上层决定要不要紧。 */
+#define ADC_CAL_RAIL_LO     100u     /* 低于这个码视为贴近 0V 轨 */
+#define ADC_CAL_RAIL_HI     3995u    /* 高于这个码视为贴近 VDDA 轨 */
 #define ADC_CAL_MIN_VALID   2u       /* 至少要有一半样本有效 */
 
 /* VREFINT 的出厂校准值（3.3V 供电、25℃ 时的 ADC 读数） */
@@ -244,6 +262,20 @@ void ADC_GetCalInfo(float *off_v, uint16_t *spread, uint8_t *plausible)
     if (plausible){ *plausible = s_cal_plausible; }
 }
 
+void ADC_GetCalNoise(uint16_t *sigma, uint8_t *rail)
+{
+    if (sigma) { sigma[0] = s_cal_sigma[0]; sigma[1] = s_cal_sigma[1]; sigma[2] = s_cal_sigma[2]; }
+    if (rail)  { *rail = s_cal_rail; }
+}
+
+/* 把"原始码计数"折算成相电流（A）。
+ * AMP_PER_V_PHASE 是本文件内部的宏，main.c 看不到，
+ * 所以在这里包一层，别让上层自己再按 LSB 换算一遍（换错了很难发现）。 */
+float ADC_CountsToAmp(uint16_t counts)
+{
+    return (float)counts * s_vdda / 4095.0f * AMP_PER_V_PHASE;
+}
+
 /* ---------------- 标定 ---------------- */
 
 void ADC_CalibrateOffset(uint16_t n)
@@ -252,29 +284,34 @@ void ADC_CalibrateOffset(uint16_t n)
 
     uint16_t ra, rb, rc;
     uint32_t sa = 0u, sb = 0u, sc = 0u;
+    uint32_t ssa = 0u, ssb = 0u, ssc = 0u;      /* 平方和，算标准差用 */
     uint16_t mn[3] = {0xFFFFu, 0xFFFFu, 0xFFFFu};
     uint16_t mx[3] = {0u, 0u, 0u};
     uint16_t ok_n = 0u;
+    uint16_t rail_n = 0u;
 
     /* 标定期间先作废：这一轮的读数一律无效，
      * 否则主循环/中断会拿着"半新半旧"的零点去算电流。 */
-    s_offset_ok    = 0;
+    s_offset_ok     = 0;
     s_cal_plausible = 0;
+    s_cal_rail      = 0;
 
     for (uint16_t i = 0; i < n; i++) {
         snap_cur3(&ra, &rb, &rc);
 
-        /* 三路放大器的中点是同一个参考，原始码应当彼此接近。
-         * 差得离谱 = 这一拍读到的是悬空或半更新数据，直接丢掉。
-         * （实测：EN=0 悬空时三路能在 0 ~ 94 计数之间乱跳。） */
-        uint16_t hi = ra; if (rb > hi) hi = rb; if (rc > hi) hi = rc;
-        uint16_t lo = ra; if (rb < lo) lo = rb; if (rc < lo) lo = rc;
-        if ((uint16_t)(hi - lo) > ADC_CAL_MAX_SPREAD) {
+        /* 只丢"贴近轨"的样本：接近 0V = 放大器没工作；接近 VDDA = 断线或拉轨。
+         * 噪声再大也不该被判废 —— 第一版按三相差值筛，实测把 17/20 拍判废，
+         * 结果是零点正常的板子被拒绝启动。 */
+        if (ra < ADC_CAL_RAIL_LO || ra > ADC_CAL_RAIL_HI ||
+            rb < ADC_CAL_RAIL_LO || rb > ADC_CAL_RAIL_HI ||
+            rc < ADC_CAL_RAIL_LO || rc > ADC_CAL_RAIL_HI) {
+            rail_n++;
             HAL_Delay(2);
             continue;
         }
 
         sa += ra; sb += rb; sc += rc;
+        ssa += (uint32_t)ra * ra; ssb += (uint32_t)rb * rb; ssc += (uint32_t)rc * rc;
         if (ra < mn[0]) mn[0] = ra;  if (ra > mx[0]) mx[0] = ra;
         if (rb < mn[1]) mn[1] = rb;  if (rb > mx[1]) mx[1] = rb;
         if (rc < mn[2]) mn[2] = rc;  if (rc > mx[2]) mx[2] = rc;
@@ -282,21 +319,40 @@ void ADC_CalibrateOffset(uint16_t n)
         HAL_Delay(2);
     }
 
-    s_off_bus = raw_to_v(s_slow_raw[ADC_SLOW_CBUS]);
+    s_cal_rail = (rail_n > 255u) ? 255u : (uint8_t)rail_n;
+    s_off_bus  = raw_to_v(s_slow_raw[ADC_SLOW_CBUS]);
     s_lpf_init = 0;
     s_cur_last[0] = s_cur_last[1] = s_cur_last[2] = 0.0f;
 
     if (ok_n < (uint16_t)(n / ADC_CAL_MIN_VALID) || ok_n == 0u) {
         /* 有效样本不够：保持"未标定"状态。
-         * 上一版没有这个分支 -- 垃圾零点会被照单全收，一路带进电流环和保护，
-         * 表现是"IBUS 只有 0.2A 却报相电流过大"。 */
+         * 最常见的原因是 EN=0 睡眠态放大器输出贴 0V 轨 —— 那种情况下
+         * 本来也不该标定，上层会看到 s_cal_rail 很高。 */
         s_cal_spread[0] = s_cal_spread[1] = s_cal_spread[2] = 0xFFFFu;
+        s_cal_sigma[0]  = s_cal_sigma[1]  = s_cal_sigma[2]  = 0xFFFFu;
         return;
     }
 
-    s_off[0] = raw_to_v((uint16_t)(sa / ok_n));
-    s_off[1] = raw_to_v((uint16_t)(sb / ok_n));
-    s_off[2] = raw_to_v((uint16_t)(sc / ok_n));
+    uint16_t ma = (uint16_t)(sa / ok_n);
+    uint16_t mb = (uint16_t)(sb / ok_n);
+    uint16_t mc = (uint16_t)(sc / ok_n);
+
+    s_off[0] = raw_to_v(ma);
+    s_off[1] = raw_to_v(mb);
+    s_off[2] = raw_to_v(mc);
+
+    /* 标准差 σ = sqrt(Σx²/n - mean²)。
+     * 用 float 算完再回存成整数计数，够精度也够省。 */
+    float inv = 1.0f / (float)ok_n;
+    float va = (float)ssa * inv - (float)ma * (float)ma;
+    float vb = (float)ssb * inv - (float)mb * (float)mb;
+    float vc = (float)ssc * inv - (float)mc * (float)mc;
+    if (va < 0.0f) va = 0.0f;
+    if (vb < 0.0f) vb = 0.0f;
+    if (vc < 0.0f) vc = 0.0f;
+    s_cal_sigma[0] = (uint16_t)(sqrtf(va) + 0.5f);
+    s_cal_sigma[1] = (uint16_t)(sqrtf(vb) + 0.5f);
+    s_cal_sigma[2] = (uint16_t)(sqrtf(vc) + 0.5f);
 
     for (uint8_t i = 0; i < 3u; i++) {
         s_cal_spread[i] = (uint16_t)(mx[i] - mn[i]);
@@ -307,8 +363,7 @@ void ADC_CalibrateOffset(uint16_t n)
      * 所以这里不能一刀切地要求 1.65V。 */
     s_cal_plausible = 1u;
     s_offset_ok     = 1u;
-}
-/* ---------------- 采样 ---------------- */
+}/* ---------------- 采样 ---------------- */
 
 /* 启动一次快通道转换（三相电流 + VREFINT）。
  *

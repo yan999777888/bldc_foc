@@ -495,17 +495,37 @@ def t_iphase_zero(m: MotorController) -> Result:
         vals = [s[key] for s in samples]
         worst.append((key, to_v(min(vals)), to_v(max(vals)), max(vals) - min(vals)))
 
-    bad = [(k, lo, hi) for (k, lo, hi, sp) in worst if lo < 1.40 or hi > 1.90]
+    # 零点判据看"均值"而不是"瞬时范围"：
+    # 噪声是叠加在正常电平上的，瞬时值会跑出窗口，但均值必须落在中点附近。
+    # （上一版按瞬时 min/max 判，本板实测单相峰峰值 154 计数，
+    #   1.40~1.90V 窗口对应 1760~2390 计数，瞬时值偶尔会踩到边界。）
+    means = []
+    for key in ("ia", "ib", "ic"):
+        vals = [s[key] for s in samples]
+        mean_v = to_v(sum(vals) / len(vals))
+        sigma = (sum((x - sum(vals) / len(vals)) ** 2 for x in vals) / len(vals)) ** 0.5
+        means.append((key, mean_v, sigma, max(vals) - min(vals)))
+
+    bad = [(k, mv) for (k, mv, sg, sp) in means if mv < 1.40 or mv > 1.90]
     if bad:
-        detail = "，".join(f"{k.upper()}={lo:.3f}~{hi:.3f}V" for (k, lo, hi) in bad)
-        return False, (f"使能后三相零点电压不在 1.40~1.90V：{detail}。"
+        detail = "，".join(f"{k.upper()}={mv:.3f}V" for (k, mv) in bad)
+        return False, (f"使能后三相零点均值不在 1.40~1.90V：{detail}。"
                        "接近 0 = 放大器没工作或 3.3V 参考没建立；"
                        "接近 3.3V = 放大器输出顶到轨。")
 
-    spread = max(sp for (_, _, _, sp) in worst)
-    if spread > 120:
-        return False, (f"使能后三相原始码在抖动（最大峰峰值 {spread} 计数 ≈ "
-                       f"{spread * vdda / 4095.0:.3f}V）：IOUT 线路悬空或接触不良。")
+    # 噪声单独报，不当作故障拦掉 —— 本板实测 σ≈50 计数是正常水平。
+    # 但噪声会直接决定电流环能不能用，所以要打出来让人看见。
+    sigma_max = max(sg for (_, _, sg, _) in means)
+    sigma_amp = sigma_max * vdda / 4095.0 * 100.0     # 5V/V 档 100 A/V
+    spread = max(sp for (_, _, _, sp) in means)
+    if sigma_max > 150:
+        return False, (f"使能后三相噪声过大（σ 最大 {sigma_max:.0f} 计数 ≈ {sigma_amp:.1f}A）："
+                       "IOUT 线路悬空或接触不良，电流环无法使用。")
+
+    noise_note = ""
+    if sigma_amp > 2.0:
+        noise_note = (f" 注意：噪声 σ≈{sigma_amp:.1f}A 偏大（5V/V 档 81mA/LSB），"
+                      "拆 R47 换 20V/V 档可降到约 1/4。")
 
     # ---- 第三段：正常进力矩模式，看标定后的读数 ----
     m.set_torque(0)
@@ -516,12 +536,16 @@ def t_iphase_zero(m: MotorController) -> Result:
         return False, "零点电压正常，但力矩模式没收到遥测帧。"
 
     pk = max(s.ipeak for s in states)
-    vtxt = "，".join(f"{k.upper()}={lo:.3f}V" for (k, lo, hi, sp) in worst)
-    if pk > 0.8:
-        return False, (f"零点电压正常（{vtxt}），但 Q0 下三相最大 |I| = {pk:.2f}A，超判据 0.8A。"
-                       f"5V/V 档位下 0.8A 只有 10 个计数，先发 D 看原始码抖动再定。")
-    return True, (f"使能后零点 {vtxt}（在 1.40~1.90V 内，抖动 ≤{spread} 计数），"
-                  f"Q0 下三相最大 |I| = {pk:.2f}A。")
+    vtxt = "，".join(f"{k.upper()}={mv:.3f}V" for (k, mv, sg, sp) in means)
+    # 阈值按实测噪声定：判据要大于噪声峰峰值，否则测的是噪声不是零点。
+    limit = max(0.8, sigma_amp * 3.0)
+    if pk > limit:
+        return False, (f"零点均值正常（{vtxt}），但 Q0 下三相最大 |I| = {pk:.2f}A，"
+                       f"超过按噪声定的判据 {limit:.2f}A。"
+                       f"噪声 σ≈{sigma_amp:.1f}A，拆 R47 上 20V/V 档可把噪声降到约 1/4。")
+    return True, (f"使能后零点均值 {vtxt}（在 1.40~1.90V 内），"
+                  f"噪声 σ={sigma_max:.0f} 计数≈{sigma_amp:.1f}A、峰峰值 {spread} 计数，"
+                  f"Q0 下三相最大 |I| = {pk:.2f}A（判据 {limit:.2f}A）。{noise_note}")
 
 
 def t_vdda(m: MotorController) -> Result:

@@ -13,6 +13,7 @@
 电流一阶跟随、转速积分、位置按转速累加。
 """
 
+import random
 import sys
 import time
 import types
@@ -63,6 +64,9 @@ class FakeSerial:
         self.ki = 0.0006
         self.hall_i = 0
         self.stop_events = 0
+
+        # 固定种子：噪声要可复现，否则同一份固件两次跑结果不一样没法定位
+        self._rng = random.Random(20261204)
 
     # ---------------------------------------------------------- 串口接口
     def read(self, n):
@@ -233,19 +237,27 @@ class FakeSerial:
                           f"CBUS=0 VBUS=1043 NTC=1871 | step=0\n").encode("gb2312",
                                                                          errors="replace")
         elif c == "E":
-            # 只使能不开栅极：连打 20 组原始码。栅极全关，电机不会有电流，
-            # 三相原始码应稳定在 VREF/2 ≈ 2048 附近。
+            # 只使能不开栅极：连打 20 组原始码。栅极全关，电机不会有电流。
+            # 噪声水平照抄 2026-12-04 实测：零点 1.631/1.650/1.639V，
+            # 单相 σ≈50 计数、峰峰值≈150 计数（5V/V 档下约 4A σ）。
+            # 模拟器必须带噪声 —— 否则判据"按噪声定阈值"在离线环境里永远测不出来。
             self.mode = 0
             self.duty = 0.0
             self._buf += "[使能诊断] 开始：EN 拉高，栅极保持全关，电机不会有任何电流\n".encode(
                 "gb2312", errors="replace")
             self._buf += "[使能诊断] 使能前 nFAULT=高(正常)\n".encode(
                 "gb2312", errors="replace")
+            base = {"IA": 2052, "IB": 2076, "IC": 2063}
             for k in range(20):
+                row = {n: int(round(base[n] + self._rng.gauss(0, 50))) for n in base}
                 self._buf += (
                     f"[使能诊断] t={(k + 1) * 50:4d}ms nFAULT=高 EN=1 | "
-                    f"IA=2046 IB=2051 IC=2049 VREF=1512 | "
-                    f"CBUS=   3 VBUS=1043 NTC=1871\n").encode("gb2312", errors="replace")
+                    f"IA={row['IA']:4d} IB={row['IB']:4d} IC={row['IC']:4d} "
+                    f"VREF={int(round(1516 + self._rng.gauss(0, 3)))} | "
+                    f"CBUS={max(0, int(round(self._rng.gauss(5, 12)))):4d} "
+                    f"VBUS={int(round(1112 + self._rng.gauss(0, 37)))} "
+                    f"NTC={int(round(2238 + self._rng.gauss(0, 52)))}\n"
+                ).encode("gb2312", errors="replace")
             self._buf += "[使能诊断] 结束，EN 已拉低。判读：\n".encode(
                 "gb2312", errors="replace")
         elif c == "I":

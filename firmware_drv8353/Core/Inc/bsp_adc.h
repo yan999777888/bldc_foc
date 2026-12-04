@@ -51,6 +51,11 @@ void  ADC_Init(void);
  * 保持"未标定"状态，调用方应据此拒绝启动。 */
 void  ADC_CalibrateOffset(uint16_t n);
 
+/* 标定默认样本数。噪声 σ/√N 才是零点的实际误差：
+ * 实测本板 σ≈50 计数，N=128 时零点误差约 4.4 计数（≈0.36A @5V/V）。
+ * N=32 只有 8.8 计数（0.72A），偏大；每次标定耗时 128x2ms = 256ms，可接受。 */
+#define ADC_CAL_DEFAULT_N   128u
+
 /* 已使能时放大器输出中点应为 VREF/2 ≈ 1.65V；
  * 偏离这个窗口说明放大器没建立或已损坏，不能带病运行。 */
 #define ADC_MID_LO_V   1.40f
@@ -58,6 +63,12 @@ void  ADC_CalibrateOffset(uint16_t n);
 
 /* 读最近一次标定的结果：三个零点电压、标定期间原始码峰峰值、是否可信 */
 void  ADC_GetCalInfo(float *off_v, uint16_t *spread, uint8_t *plausible);
+
+/* 标定期间的噪声统计：各相标准差（计数）与被判为贴轨的拍数 */
+void  ADC_GetCalNoise(uint16_t *sigma, uint8_t *rail);
+
+/* 原始码计数 -> 相电流（A），按当前板上增益档位换算 */
+float ADC_CountsToAmp(uint16_t counts);
 
 /* 取一份最新样本（含 50ms 低通，用于显示与慢速保护） */
 void  ADC_GetSample(drv_sample_t *out);

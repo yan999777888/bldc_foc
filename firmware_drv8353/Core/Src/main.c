@@ -253,7 +253,7 @@ int main(void)
     /* 停机状态下预标定三相电流零点。
      * 注意：此时 DRV_EN 还是低，驱动器在 sleep，电流放大器没开，
      * 这次标定只能算"粗值"，真正可用的零点在 motor_start() 使能后重标。 */
-    ADC_CalibrateOffset(64);
+    ADC_CalibrateOffset(ADC_CAL_DEFAULT_N);
     ADC_GetSample(&s_smp);
     printf("[标定] 预标零点（驱动器未使能，仅供参考）: IA=%.3fA IB=%.3fA IC=%.3fA\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
@@ -711,20 +711,30 @@ static void motor_start(mode_e m)
      * 输出不是 1.65V 中点而是 0V。上电时那次标定等于把 0V 当成零点，
      * 一旦使能驱动器，中点跳到 1.65V，三相就会凭空读出 +165A。
      * 所以必须在"已使能 + 占空比 0 + 电机静止"这个真实的零电流状态下重标一次。 */
-    ADC_CalibrateOffset(32);
+    ADC_CalibrateOffset(ADC_CAL_DEFAULT_N);
 
     /* 零点可信度检查 —— 上一版完全没有这一步。
      * 垃圾零点会一路带进电流环和保护，表现为"母线只有 0.2A 却报相电流过大"。
      * 现在标定不可信、或者零点明显不在中点，直接拒绝启动。 */
     {
         float    off_v[3];
-        uint16_t sp[3];
-        uint8_t  plausible = 0u;
+        uint16_t sp[3], sg[3];
+        uint8_t  plausible = 0u, rail = 0u;
         ADC_GetCalInfo(off_v, sp, &plausible);
+        ADC_GetCalNoise(sg, &rail);
 
-        printf("[标定] 使能后零点电压: IA=%.3fV IB=%.3fV IC=%.3fV (应≈1.65V)"
-               "  原始码峰峰值=%u/%u/%u 计数\r\n",
-               off_v[0], off_v[1], off_v[2], sp[0], sp[1], sp[2]);
+        printf("[标定] 使能后零点电压: IA=%.3fV IB=%.3fV IC=%.3fV (应≈1.65V)\r\n",
+               off_v[0], off_v[1], off_v[2]);
+        printf("[标定] 噪声 σ=%u/%u/%u 计数  峰峰值=%u/%u/%u 计数  贴轨拍数=%u\r\n",
+               sg[0], sg[1], sg[2], sp[0], sp[1], sp[2], (unsigned)rail);
+        /* 噪声折算成电流打出来，免得每次都要自己按 LSB 换算 */
+        printf("[标定] 噪声折合相电流 σ=%.2f/%.2f/%.2f A\r\n",
+               ADC_CountsToAmp(sg[0]), ADC_CountsToAmp(sg[1]), ADC_CountsToAmp(sg[2]));
+
+        if (rail > 0u) {
+            printf("[标定] >> 有 %u 拍被判为贴轨：放大器可能没建立或输入断线\r\n",
+                   (unsigned)rail);
+        }
 
         if (!plausible) {
             DRV_Disable();

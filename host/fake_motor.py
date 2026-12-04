@@ -19,7 +19,7 @@ import time
 import types
 
 import motor_api
-from debug_plan import AUTO_TESTS, PLAN
+from debug_plan import AUTO_TESTS, HALL_FLO, PLAN
 
 # 这两步天然需要人手（转轴 / 堵轴），模拟器里没有意义
 SKIP_IN_SIM = {"t_hall_turn", "t_pos_runaway"}
@@ -158,12 +158,21 @@ class FakeSerial:
             self._emit_frame()
 
     def _emit_frame(self):
-        hall = 1 + (self.hall_i % 6)
         hall = [4, 6, 2, 3, 1, 5][self.hall_i % 6]     # 100,110,010,011,001,101
         cur = self.ipeak
-        pat = [(cur, -cur, 0.0), (cur, 0.0, -cur), (0.0, cur, -cur),
-               (-cur, cur, 0.0), (0.0, -cur, cur), (-cur, 0.0, cur)]
-        ia, ib, ic = pat[self.hall_i % 6]
+
+        # 悬空相必须和固件 STEP_TBL/HALL2STEP 一致（debug_plan.HALL_FLO）。
+        # 以前这里写死了一张 pat 表，和固件换相表对不上（6 个状态里 5 个
+        # 悬空相是错的），于是离线自检的 3.2 永远过不了、真机却可能是好的，
+        # 两边都失去意义。现在直接从 HALL_FLO 推。
+        flo = HALL_FLO[hall]
+        sign = 1.0 if (self.hall_i % 2 == 0) else -1.0
+        vals = {}
+        cond = [p for p in "ABC" if p != flo]
+        vals[cond[0]] = sign * cur
+        vals[cond[1]] = -sign * cur
+        vals[flo] = 0.0
+        ia, ib, ic = vals["A"], vals["B"], vals["C"]
 
         # 固件现在发的是 8 点滑动平均后的相电流，噪声 sigma 已被压到 1/sqrt(8)。
         # 实测本板 5V/V 档原始 sigma≈5.0A -> 滤波后≈1.77A。

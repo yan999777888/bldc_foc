@@ -175,8 +175,13 @@ PLAN: List[Step] = [
         title="三相电流形态",
         purpose="六步换相任何时刻只有两相导通、第三相悬空，电流读数必须满足这个形态。",
         how="点『执行』（先进速度模式跑稳，再 50Hz 采 2 秒）。",
-        expect="≥70% 的帧满足：最大相电流 >1A，且最小相电流接近 0。",
-        hint="三相都很大或都接近 0：采样窗口不在下桥导通段，或 IOUT 接线错。"
+        expect="≥80% 的霍尔状态满足：该状态下导通两相一正一负、"
+               "悬空相（按固件换相表确定是谁）均值接近 0。",
+        hint="判据按霍尔状态分组求均值，不逐帧判：本板 5V/V 档 8 点平均后"
+             "噪声 σ≈1.77A，比 300rpm 下的信号 1.31A 还大，逐帧判据在 SNR<1 时"
+             "物理上不可能稳定通过。分组后每状态 ~20 帧，噪声降到约 0.4A。"
+             "导通相不反相 -> IOUT 三根线接错相序；"
+             "导通相正常但悬空相不接近 0 -> 采样点落在上桥导通段。"
              "这是电流环的地基，不通过不要往下做。",
         auto="t_current_shape", spins=True,
         safety="电机会以 300rpm 空载运行。",
@@ -627,6 +632,28 @@ def t_openloop(m: MotorController) -> Result:
                 "判据：转速 >30rpm 且位置变化 >48。")
 
 
+# 六步换相表：每个霍尔状态下"哪一相悬空、哪两相导通"。
+# 必须和固件 bsp_drv8353.c 的 STEP_TBL + HALL2STEP 保持一致，否则判据会
+# 把"接错相序"误判成"采样点不对"。
+#
+# 固件 STEP_TBL（pwm=高边走 PWM 的相，low=低边常通的相，flo=悬空的相）：
+#   step0: C+ B- flo=A   霍尔 100
+#   step1: C+ A- flo=B   霍尔 110
+#   step2: B+ A- flo=C   霍尔 010
+#   step3: B+ C- flo=A   霍尔 011
+#   step4: A+ C- flo=B   霍尔 001
+#   step5: A+ B- flo=C   霍尔 101
+# 固件 HALL2STEP（位定义 (HA<<2)|(HB<<1)|HC）：
+#   1(001)->4  2(010)->2  3(011)->3  4(100)->0  5(101)->5  6(110)->1
+#
+# 反转时固件会把 A/B 两相互换（swap_ph），所以悬空相也会跟着变。
+# 判据不写死方向：只用"该状态下悬空相应该是谁"这一条，
+# 方向由实测的导通相符号自行决定（见 t_current_shape）。
+HALL_FLO = {
+    1: "B", 2: "C", 3: "A", 4: "A", 5: "C", 6: "B",
+}
+
+
 def t_current_shape(m: MotorController) -> Result:
     m.set_speed(300)
     time.sleep(3.5)
@@ -646,26 +673,87 @@ def t_current_shape(m: MotorController) -> Result:
                        f"（mode={modes}）。电机没转起来或已停机，"
                        "这不是波形问题 -- 先看 3.1 / 4.1。")
 
-    # 判据用比值而不是绝对阈值：悬空相的读数是纯噪声，
-    # 本板 5V/V 档噪声 σ≈6A（峰峰值 15A），悬空相天然就有 1~2A。
-    # 用"最小相 < 1.5A"这种绝对阈值，等于拿噪声当故障。
-    good = 0
+    # ---------------------------------------------------------------
+    # 为什么不再逐帧判：
+    #   旧判据是"逐帧 ipeak>2A 且 min相<0.5*ipeak"，实测通过率只有 15%。
+    #   拆开看是两件事叠在一起：
+    #     1) 绝对门槛 2.0A 定高了。300rpm/17% 占空比下导通相本来就只有
+    #        1.3A 左右，第一关就直接判死，跟悬空相、采样点、接线都无关。
+    #     2) 5V/V 档 8 点滑动平均后噪声 σ≈1.77A，比信号 1.31A 还大。
+    #        逐帧要求"悬空相明显小于导通相"在 SNR<1 时物理上不可能稳定成立。
+    #   所以改成按霍尔状态分组的聚合判据：同状态 ~23 帧求均值，
+    #   噪声按 1/sqrt(N) 衰减到约 0.37A，信号 1.31A 就能干净分离。
+    #   聚合判据比逐帧判据强得多：它同时验证了"悬空相是谁"，
+    #   而不只是"有一相比较小"——后者在噪声下靠运气也能满足。
+    # ---------------------------------------------------------------
+    if running[0].hall < 0:
+        return False, "固件没送霍尔字段（需 ≥1.5），无法按状态分组。"
+
+    groups: Dict[int, List[MotorState]] = {}
     for s in running:
-        m1, m3 = s.ipeak, s.i_min_phase
-        if m1 > 2.0 and m3 < 0.5 * m1:
-            good += 1
-    ratio = good / len(running)
-    ok = ratio >= 0.70
-    peak = _stats([s.ipeak for s in running])[0]
+        if s.hall in HALL_FLO:
+            groups.setdefault(s.hall, []).append(s)
+
+    if len(groups) < 3:
+        return False, (f"{len(running)} 帧只覆盖 {len(groups)} 个霍尔状态"
+                       f"（{sorted(groups)}）。霍尔没在换，或者 300rpm 下"
+                       "2 秒内转过的状态太少 -- 先看 2.1 / 3.1。")
+
+    rows = []
+    n_ok = 0
+    for h in sorted(groups):
+        g = groups[h]
+        if len(g) < 4:
+            rows.append(f"  霍尔{h:03b} 仅 {len(g)} 帧，样本太少，跳过")
+            continue
+
+        # 该状态下的三相均值 / 标准差
+        mean = {p: _stats([getattr(s, f"i{p.lower()}") for s in g])[0]
+                for p in "ABC"}
+        std = {p: _stats([getattr(s, f"i{p.lower()}") for s in g])[1]
+               for p in "ABC"}
+
+        flo = HALL_FLO[h]
+        cond = [p for p in "ABC" if p != flo]
+
+        # 导通相：按固件表应该是一正一负、幅值接近。取幅值大的一相做基准，
+        # 另一相的符号必须相反（否则相序/极性接反了）。
+        c0, c1 = cond
+        amp = max(abs(mean[c0]), abs(mean[c1]))
+        opp = (mean[c0] * mean[c1]) < 0.0
+
+        # 悬空相的判据用"聚合后是否显著小于导通相"：
+        #   阈值取 0.5×导通相幅值，同时要求悬空相均值绝对值
+        #   不超过自身标准差（噪声基准）的 2 倍 —— 也就是"和 0 无法区分"。
+        flo_amp = abs(mean[flo])
+        flo_ok = flo_amp < 0.5 * amp and flo_amp < 2.0 * std[flo]
+        row_ok = flo_ok and opp
+        if row_ok:
+            n_ok += 1
+
+        rows.append(
+            f"  霍尔{h:03b} n={len(g):>2d} 导通 {c0}={mean[c0]:+.2f} {c1}={mean[c1]:+.2f}"
+            f" 悬空{flo}={mean[flo]:+.2f}(σ{std[flo]:.2f})"
+            f" {'OK' if row_ok else ('极性反' if not opp else '悬空相不接近0')}"
+        )
+
+    judged = len([r for r in rows if "跳过" not in r])
+    if judged == 0:
+        return False, "每个霍尔状态的帧数都不足 4，无法做聚合判据。"
+
+    ok = n_ok >= max(3, int(judged * 0.8))
     duty = _stats([s.duty for s in running])[0]
     rpm = _stats([s.rpm for s in running])[0]
-    tail = ""
-    if not ok:
-        tail = (f" 导通相 {peak:.2f}A、占空比 {duty * 100:.0f}%、转速 {rpm:.0f}rpm。"
-                "悬空相没接近 0 的常见原因：采样点落在上桥导通段，"
-                "或 IOUT 三根线接错相序。")
-    return ok, (f"{len(running)} 帧中 {good} 帧满足『两相导通、一相悬空』"
-                f"（{ratio * 100:.0f}%，判据 ≥70%），平均相电流 {peak:.2f}A。{tail}")
+    amp_all = _stats([s.ipeak for s in running])[0]
+
+    head = (f"{judged} 个霍尔状态中 {n_ok} 个满足『导通两相一正一负、"
+            f"悬空相接近 0』（判据 ≥80%）。"
+            f"逐帧 ipeak 均值 {amp_all:.2f}A、占空比 {duty * 100:.0f}%、{rpm:.0f}rpm。")
+    if ok:
+        return True, head + "\n" + "\n".join(rows)
+    return False, (head + "\n" + "\n".join(rows) +
+                   "\n  导通相不反相 -> IOUT 接线错相序；"
+                   "悬空相不接近 0 但导通相正常 -> 采样点落在上桥导通段。")
 
 
 def t_bus_consistency(m: MotorController) -> Result:

@@ -325,7 +325,7 @@ static void task_position(void)
     if (aperr < s_pos_best) {
         s_pos_best    = aperr;
         s_pos_ok_ms   = now;
-    } else if ((uint32_t)(now - s_pos_ok_ms) > 3000u) {
+    } else if (aperr > POS_DEADBAND && (uint32_t)(now - s_pos_ok_ms) > 3000u) {
         motor_stop("位置无进展(方向反/堵转)");
         return;
     }
@@ -338,6 +338,7 @@ static void task_position(void)
         s_duty        = 0.0f;
         s_duty_target = 0.0f;
         s_pos_braking = 1;
+        s_pos_ok_ms   = now;        /* 已经在位，持续刷新看门狗 */
         if (fabsf(vmeas) > 15.0f) {
             DRV_Brake();
         } else {
@@ -677,6 +678,13 @@ static void motor_start(mode_e m)
     ADC_GetSample(&s_smp);
     printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA (应接近 0)\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
+
+    if (m == MODE_HALL) {
+        /* 速度模式只跑正转（V 指令只接受正数），方向必须显式定死。
+         * 不写这一句的话 s_dir 会沿用上一次位置/力矩模式留下的值，
+         * 表现为“一进速度模式就往反方向加速”，转速环还认为自己在追 300rpm。 */
+        DRV_SetDirection(1);
+    }
 
     if (m == MODE_TORQUE) {
         s_trq_int = 0.0f;

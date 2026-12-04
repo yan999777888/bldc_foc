@@ -217,6 +217,18 @@ PLAN: List[Step] = [
         safety="用手加负载时注意别被卷住；只捏电机轴，不要碰接线。",
     ),
 
+    Step(
+        sid="4.4", group="4 速度环",
+        title="反转调速 V-300",
+        purpose="速度模式能否反向运行，以及正转切反转时会不会硬反转。",
+        how="点『执行』（先清零停机，再发 V-300 跑 4 秒后采 2 秒）。",
+        expect="转速大小 ≈300rpm（±40），且位置计数持续**减少**。",
+        hint="转速到了但位置在增加：方向镜像没生效，查 DRV_SetDirection 与 MIRROR_RAW。"
+             "转速一直是 0：换向等待卡住，看固件是否报『换向超时』。",
+        auto="t_speed_reverse", spins=True,
+        safety="电机会以 300rpm 反向空载运行，先确认轴上没有缠绕物。",
+    ),
+
     # ------------------------------------------------------------------ 5
     Step(
         sid="5.1", group="5 力矩环",
@@ -566,6 +578,25 @@ def t_speed_track(m: MotorController) -> Result:
     return ok, f"150rpm 段实测 {a:.0f}（判据 ±20），450rpm 段实测 {b:.0f}（判据 ±50）。"
 
 
+def t_speed_reverse(m: MotorController) -> Result:
+    m.zero()
+    time.sleep(0.6)
+    m.set_speed(-300)                    # V-300：速度模式反转
+    time.sleep(4.0)
+    m.set_rate(20)
+    states, others = m.collect(2.0)
+    m.stop()
+    if len(states) < 10:
+        return False, "采样帧数不足。"
+    if _has_stop_event(others):
+        return False, "反转运行触发保护停机（看固件日志是过流还是换向超时）。"
+    mean, _std, _lo, _hi = _stats([s.rpm for s in _tail(states, 500)])
+    dp = states[-1].pos - states[0].pos
+    ok = abs(mean - 300.0) <= 40.0 and dp < 0
+    return ok, (f"V-300 实测 {mean:.0f}rpm（判据 300±40），位置变化 {dp:+d} count（应减少）。"
+                "遥测里的 rpm 是大小不带符号，方向只能靠位置变化判断。")
+
+
 def t_torque_zero(m: MotorController) -> Result:
     m.set_torque(0)
     time.sleep(1.4)
@@ -712,6 +743,7 @@ AUTO_TESTS: Dict[str, Callable[[MotorController], Result]] = {
     "t_bus_consistency": t_bus_consistency,
     "t_speed_steady": t_speed_steady,
     "t_speed_track": t_speed_track,
+    "t_speed_reverse": t_speed_reverse,
     "t_torque_zero": t_torque_zero,
     "t_torque_step": t_torque_step,
     "t_torque_hold": t_torque_hold,

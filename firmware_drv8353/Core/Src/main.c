@@ -67,6 +67,8 @@
 #define SPEED_KP                0.0008f /* 每 rpm 误差给多少占空比 */
 #define SPEED_KI                0.00003f/* 积分，1kHz 调用 */
 #define SPEED_DUTY_MAX          0.35f   /* 占空比上限，防止堵转时硬顶 */
+#define SPEED_REV_RPM           60.0f   /* 低于这个转速才允许换向 */
+#define SPEED_RPM_ABS_MAX       3000    /* 目标转速绝对值上限（铭牌值） */
 
 /* 位置环（级联）。单位：count = 一个霍尔边沿 = 1/(6*极对数) 圈机械角。
  * 4 极对 -> 一圈 24 个 count；30:1 减速箱 -> 输出轴一圈 720 个 count。 */
@@ -121,7 +123,9 @@ static uint32_t s_ramp_tick   = 0;
 static drv_sample_t s_smp;
 static uint8_t   s_clk_fallback = 0;    /* 1 = HSE 起振失败，已降级到 HSI */
 static float     s_spd_int      = 0.0f; /* 速度环积分项 */
-static float     s_spd_target   = 300.0f; /* 速度模式目标 rpm，可由串口改 */
+static float     s_spd_target   = 300.0f; /* 速度模式目标 rpm，可由串口改，可为负=反转 */
+static int8_t    s_spd_dir      = 1;      /* 速度模式当前方向，符号取自 s_spd_target */
+static uint32_t  s_spd_rev_ms   = 0;      /* 换向等待计时起点，超时保护用 */
 static int32_t   s_pos_target   = 0;    /* 位置模式目标 count */
 static float     s_pos_int      = 0.0f; /* 位置环速度积分 */
 static int8_t    s_pos_dir      = 1;    /* 位置模式当前方向 */
@@ -486,9 +490,16 @@ void MOTOR_FastTick(void)
             s_ipk *= 0.999f;
         }
 
-        /* 硬件级过流：只在运行态判，超了立刻关管，故障留给 1kHz 任务去报 */
+        /* 硬件级过流：只在运行态判，超了立刻断电，故障留给 1kHz 任务去报。
+         *
+         * 以前这里只调 DRV_Coast()（清 CCER），但 s_gate_on 还是 1，
+         * 紧接着下面的 Hall_Sample() 只要抓到边沿，Hall_OnEdge -> DRV_ApplyHall
+         * 就会把栅极重新打开 —— 保护等于没做，实际退化成"短路制动"。
+         * 改成 DRV_Disable()：关管 + 拉低 EN + s_gate_on=0，
+         * apply_step 看到 s_gate_on==0 就不会再开管，彻底锁死，
+         * 只有下一次 motor_start() 的 DRV_Enable() 能解除。 */
         if (g_mode != MODE_STOP && m > IPHASE_HARD_A) {
-            DRV_Coast();
+            DRV_Disable();
             s_oc_fast = 1;
         }
     } else {
@@ -551,7 +562,33 @@ static void task_1ms(void)
 
     if (g_mode == MODE_HALL) {
         float rpm = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
-        float err = s_spd_target - rpm;
+
+        /* 换向：六步换相不能瞬间反转，必须先把转速压下来。
+         * 压到 SPEED_REV_RPM 以下才切方向，然后按新方向重新通电
+         * （转子几乎不动时没有霍尔边沿，Hall_OnEdge 不会帮我们换相）。 */
+        int8_t want = (s_spd_target >= 0.0f) ? 1 : -1;
+        if (want != s_spd_dir) {
+            if (rpm > SPEED_REV_RPM) {
+                /* 占空比归零 = 当前两个导通相都只走下桥，等效短路制动 */
+                s_spd_int = 0.0f;
+                s_duty    = 0.0f;
+                DRV_SetDuty(0.0f);
+                if ((uint32_t)(HAL_GetTick() - s_spd_rev_ms) > 3000u) {
+                    motor_stop("换向超时(转速降不下来)");
+                }
+                return;
+            }
+            s_spd_dir = want;
+            s_spd_int = 0.0f;
+            s_duty    = 0.0f;
+            DRV_SetDirection(want);
+            DRV_SetDuty(0.0f);
+            DRV_ApplyHall(Hall_ReadRaw());
+            return;
+        }
+        s_spd_rev_ms = HAL_GetTick();       /* 方向一致，计时清零 */
+
+        float err = fabsf(s_spd_target) - rpm;
 
         s_spd_int += SPEED_KI * err;
         if (s_spd_int < 0.0f)          s_spd_int = 0.0f;
@@ -680,10 +717,12 @@ static void motor_start(mode_e m)
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
 
     if (m == MODE_HALL) {
-        /* 速度模式只跑正转（V 指令只接受正数），方向必须显式定死。
+        /* 速度模式方向由目标转速的符号决定，必须在 ApplyHall 之前定死。
          * 不写这一句的话 s_dir 会沿用上一次位置/力矩模式留下的值，
          * 表现为“一进速度模式就往反方向加速”，转速环还认为自己在追 300rpm。 */
-        DRV_SetDirection(1);
+        s_spd_dir    = (s_spd_target >= 0.0f) ? 1 : -1;
+        s_spd_rev_ms = HAL_GetTick();
+        DRV_SetDirection(s_spd_dir);
     }
 
     if (m == MODE_TORQUE) {
@@ -907,14 +946,20 @@ static void task_cmd(void)
         break;
 
     case CMD_SPEED:
-        if (c.arg > 0) {
-            s_spd_target = (float)c.arg;
+        if (c.arg == 0) {
+            /* V0 = 停机。速度环没有“目标 0”这个稳态，直接停比让 PI 干等安全。 */
+            motor_stop("速度目标 0");
+            break;
         }
-        if (g_mode == MODE_HALL) {
-            /* 已在速度模式：只改目标，不重启（重启会重新标定 + 重走软起动） */
-        } else {
+        if (c.arg >  SPEED_RPM_ABS_MAX) c.arg =  SPEED_RPM_ABS_MAX;
+        if (c.arg < -SPEED_RPM_ABS_MAX) c.arg = -SPEED_RPM_ABS_MAX;
+        s_spd_target = (float)c.arg;          /* 负数 = 反转 */
+
+        if (g_mode != MODE_HALL) {
             motor_start(MODE_HALL);
         }
+        /* 已在速度模式：只改目标，不重启（重启会重新标定 + 重走软起动）。
+         * 目标符号变了，由 task_1ms 里的换向逻辑先降速再切方向。 */
         break;
 
     case CMD_POS:

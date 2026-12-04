@@ -297,7 +297,7 @@ class MotorController:
         self.send(f"M{int(mode)}")
 
     def set_speed(self, rpm: float) -> None:
-        """速度模式，目标转速（电机轴 rpm）。"""
+        """速度模式，目标转速（电机轴 rpm）。负数 = 反转；0 = 停机。"""
         self.send(f"V{int(round(rpm))}")
 
     def set_position(self, count: int) -> None:

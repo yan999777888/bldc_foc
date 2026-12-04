@@ -51,6 +51,8 @@ class FakeSerial:
         self.rate = 20
 
         self.v_target = 0.0
+        self.v_dir = 1
+        self._pending_dir = 1
         self.q_target = 0.0
         self.q_dir = 1
         self.p_target = 0
@@ -93,9 +95,18 @@ class FakeSerial:
         self.t += dt
 
         if self.mode == 2:                      # 速度环
-            self.rpm += (self.v_target - self.rpm) * min(1.0, dt * 4.0)
-            self.duty = min(0.45, 0.02 + abs(self.rpm) * 0.00055)
-            self.ipeak = self.duty * 12.0
+            # 换向：固件要求先把转速压到 60rpm 以下才切方向，模拟器照做
+            if self._pending_dir != self.v_dir:
+                if abs(self.rpm) > 60.0:
+                    self.rpm *= max(0.0, 1.0 - dt * 6.0)      # 短路制动
+                    self.duty = 0.0
+                    self.ipeak *= 0.9
+                else:
+                    self.v_dir = self._pending_dir
+            else:
+                self.rpm += (self.v_dir * self.v_target - self.rpm) * min(1.0, dt * 4.0)
+                self.duty = min(0.45, 0.02 + abs(self.rpm) * 0.00055)
+                self.ipeak = self.duty * 12.0
         elif self.mode == 4:                    # 力矩环
             self.ipeak += (self.q_target - self.ipeak) * min(1.0, dt * 12.0)
             self.rpm += self.q_dir * self.ipeak * 6.0 * dt
@@ -149,8 +160,10 @@ class FakeSerial:
         pat = [(cur, -cur, 0.0), (cur, 0.0, -cur), (0.0, cur, -cur),
                (-cur, cur, 0.0), (0.0, -cur, cur), (-cur, 0.0, cur)]
         ia, ib, ic = pat[self.hall_i % 6]
+        # rpm 发的是大小不带符号，和固件的 Hall_GetSpeedRpm() 一致；
+        # 方向只能从位置计数的增减看出来。
         self._buf += (f"$T,{int(self.t * 1000)},{self.mode},{self.pos},"
-                      f"{int(self.rpm * 10)},{int(ia * 1000)},{int(ib * 1000)},"
+                      f"{int(abs(self.rpm) * 10)},{int(ia * 1000)},{int(ib * 1000)},"
                       f"{int(ic * 1000)},{int(self.ibus * 1000)},{int(self.vbus * 100)},"
                       f"{int(self.temp * 10)},{int(self.duty * 1000)},0,{hall}\n"
                       ).encode("ascii")
@@ -186,8 +199,12 @@ class FakeSerial:
             self.q_dir = 1 if v >= 0 else -1
             self.mode = 4
         elif c == "V":
-            self.v_target = float(v)
-            self.mode = 2
+            if v == 0:                          # V0 = 停机（固件行为）
+                self._stop("速度目标 0")
+            else:
+                self.v_target = float(abs(v))
+                self._pending_dir = 1 if v > 0 else -1
+                self.mode = 2
         elif c == "P":
             self.p_target = v
             self.p_best = 1 << 30

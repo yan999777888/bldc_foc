@@ -49,6 +49,28 @@ void               Hall_ZeroCount(void);
 /* 超过 timeout_ms 没有跳变 -> 认为堵转/停转 */
 uint8_t            Hall_IsStalled(uint32_t timeout_ms);
 
+/* 诊断用：把测速链路上各个闸门的状态一次性取出来。
+ * Hall_GetSpeedRpm() 返回 0 有三个互斥原因（period_us<150 / valid==0 /
+ * 300ms 无边沿），只打 rpm=0 分不清是哪一个，这里全部暴露。 */
+typedef struct {
+    uint8_t  valid;          /* 是否确认过有效跳变 */
+    uint8_t  stalled;        /* Hall_IsStalled(300) 的结果 */
+    uint8_t  gate_period;    /* period_us < 150  -> 这一条就足以让 rpm=0 */
+    uint8_t  gate_valid;     /* valid==0         -> 这一条就足以让 rpm=0 */
+    uint8_t  gate_stall;     /* 300ms 无边沿     -> 这一条就足以让 rpm=0 */
+    uint8_t  raw;            /* 当前霍尔 3bit */
+    uint8_t  live;           /* 实时引脚电平（绕过状态机） */
+    int8_t   step;
+    int8_t   dir;
+    int32_t  count;
+    uint32_t edges;
+    uint32_t period_us;
+    uint32_t since_edge_ms;  /* 距上一次被接受的边沿多少毫秒 */
+    float    rpm;            /* Hall_GetSpeedRpm() 的实际返回值 */
+} hall_diag_t;
+
+void               Hall_GetDiag(hall_diag_t *out);
+
 /* 每次霍尔跳变后回调（弱函数，默认空实现，在 main.c 里接管换相） */
 void               Hall_OnEdge(uint8_t raw);
 

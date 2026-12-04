@@ -1202,6 +1202,41 @@ static void task_cmd(void)
         break;
     }
 
+    case CMD_HALL_DIAG: {
+        /* 专门用来定位"电机在转但转速恒为 0"。
+         *
+         * Hall_GetSpeedRpm() 返回 0 只有三个互斥原因：
+         *   gate_period: period_us < 150      -> 边沿太密（干扰）或从未算过周期
+         *   gate_valid : valid == 0          -> 复位后还没确认到任何有效跳变
+         *   gate_stall : 300ms 没有新边沿    -> 真的停转 / 霍尔没信号
+         * 只打一行 rpm=0 分不清是哪一条，这里三条全部打出来，并给出判读建议。
+         *
+         * 注意 valid 的坑：motor_start() 里调了 Hall_Reset()，它把 valid 清 0；
+         * 而 Hall_IsStalled() 里 `if (!valid) return 1`，于是"刚复位"会被
+         * 当成"已停转"，转速恒 0。换相走的是 Hall_OnEdge(raw)，不依赖 valid，
+         * 所以电机会照常转起来 -- 现象就是"在转但读不到速度"。 */
+        hall_diag_t hd;
+        Hall_GetDiag(&hd);
+
+        printf("[霍尔诊断] raw=%u%u%u live=%u%u%u step=%d dir=%+d count=%ld edges=%lu\r\n",
+               (hd.raw >> 2) & 1u, (hd.raw >> 1) & 1u, hd.raw & 1u,
+               (hd.live >> 2) & 1u, (hd.live >> 1) & 1u, hd.live & 1u,
+               (int)hd.step, (int)hd.dir, (long)hd.count, (unsigned long)hd.edges);
+        printf("[霍尔诊断] period_us=%lu  since_edge=%lums  valid=%u  stalled=%u\r\n",
+               (unsigned long)hd.period_us, (unsigned long)hd.since_edge_ms,
+               (unsigned)hd.valid, (unsigned)hd.stalled);
+        printf("[霍尔诊断] 闸门: period<150=%u  valid==0=%u  300ms无边沿=%u  -> rpm=%.1f\r\n",
+               (unsigned)hd.gate_period, (unsigned)hd.gate_valid,
+               (unsigned)hd.gate_stall,
+               Hall_GetSpeedRpm(MOTOR_POLE_PAIRS));
+        printf("           判读：valid==0 且 edges 一直在涨 -> Hall_Reset 复位后\r\n");
+        printf("                 尚未确认到有效跳变（设计缺陷，需修）\r\n");
+        printf("                 period<150 -> 霍尔线受 PWM 干扰，边沿过密\r\n");
+        printf("                 300ms无边沿 且 live 不变 -> 霍尔没信号/断线\r\n");
+        printf("                 live 在变 但 edges 不涨 -> 确认计数被消隐/毛刺分支吃掉\r\n");
+        break;
+    }
+
     case CMD_KP:
         if (c.arg < 1)   c.arg = 1;
         if (c.arg > 500) c.arg = 500;

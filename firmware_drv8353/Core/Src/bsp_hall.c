@@ -201,6 +201,7 @@ float Hall_GetSpeedRpm(uint8_t pole_pairs)
     return 60000000.0f / ((float)p * 6.0f * (float)pole_pairs);
 }
 
+
 float Hall_GetElecAngleDeg(void)
 {
     int8_t st = s_hall.step;
@@ -244,4 +245,33 @@ uint8_t Hall_IsStalled(uint32_t timeout_ms)
         return 1u;
     }
     return ((HAL_GetTick() - s_last_change_ms) > timeout_ms) ? 1u : 0u;
+}
+
+/* 诊断：把测速链路的三个闸门全部暴露。
+ * 不在这里做任何修复判断，只如实上报，让上位机/串口日志能直接定位。 */
+void Hall_GetDiag(hall_diag_t *out)
+{
+    uint32_t p;
+    uint8_t  valid;
+
+    __disable_irq();
+    p        = s_hall.period_us;
+    valid    = s_hall.valid;
+    out->raw       = s_hall.raw;
+    out->step      = s_hall.step;
+    out->dir       = s_hall.dir;
+    out->count     = s_hall.count;
+    out->edges     = s_hall.edges;
+    out->period_us = p;
+    out->since_edge_ms = (uint32_t)(HAL_GetTick() - s_last_change_ms);
+    __enable_irq();
+
+    out->live = Hall_ReadRaw();
+
+    out->valid       = valid;
+    out->gate_period = (p < 150u) ? 1u : 0u;
+    out->gate_valid  = (valid == 0u) ? 1u : 0u;
+    out->gate_stall  = (out->since_edge_ms > 300u) ? 1u : 0u;
+    out->stalled     = Hall_IsStalled(300u);
+    out->rpm         = 0.0f;      /* 由调用方按自己的极对数再算一次 */
 }

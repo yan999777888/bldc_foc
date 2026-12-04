@@ -49,12 +49,20 @@
 #define IPHASE_MAX_A            20.0f   /* µ¥ÏàµçÁ÷ÉÏÏŞ£¬·À¶Â×ªÉÕÈÆ×é */
 
 /* ±£»¤ãĞÖµ±ØĞëËæÊµ²âÔëÉù×ÔÊÊÓ¦£¬·ñÔò´¿ÔëÉù¾ÍÄÜÎóÍ£»ú¡£
- * ÒÀ¾İ£º¸ßË¹ÔëÉùÈ¡ N ¸öÑù±¾µÄ×î´óÖµ£¬ÆÚÍûÔ¼ sigma*sqrt(2*ln N)¡£
- *   Ó²±£»¤£¨20kHz µ¥ÅÄË²Ê±£©£ºN Ğ¡£¬È¡ 8*sigma Áô×ãÓàÁ¿
- *   Èí±£»¤£¨50ms ·åÖµ±£³Ö£©£ºN=3000£¬È¡ 6*sigma_filt
- * Êµ²â±¾°å 5V/V µµ sigma=5.0A -> Ó²ãĞÖµÌ§µ½ 40A£¬ÈíãĞÖµ 10.6A<20A ²»±ä¡£ */
+ *
+ * Ó²±£»¤£¨20kHz µ¥ÅÄË²Ê±£©£º¶ÌÂ·µçÁ÷ÉÏÉı¼«¿ì£¬²»ÄÜ³ÔÂË²¨ÑÓ³Ù£¬
+ *   ãĞÖµ = max(±ê³Æ, 8*sigma_raw)¡£sigma 5~6A Ê±Ì§µ½ 40~49A¡£
+ *
+ * Èí±£»¤£º²»ÄÜÓÃ"·åÖµ±£³Ö"¡£Êµ²â±¾°åÔëÉùÊÇ²îÄ£ñîºÏ£¨IA vs IC r=-0.88£©£¬
+ *   ÏàÁÚ²ÉÑùÏà¹Ø£¬8 µã»¬¶¯Æ½¾ùÑ¹²»ÏÂÈ¥£¨¶Ô°×ÔëÉù²Å°´ 1/sqrt(8) Ë¥¼õ£©¡£
+ *   ½á¹ûÊÇÔëÉù·å·åÖµ 15.2A + »»ÏàË²Ì¬¾ÍÄÜÔ½¹ı 20A ãĞÖµ£¬
+ *   ¶ø´ËÊ±ÕæµçÁ÷Ö»ÓĞ 0.8A£¨IBUS 0.14A / duty 18%£©-- ´¿Îó¶¯×÷¡£
+ *   ¸Ä³É"Á¬Ğø OC_SOFT_HOLD_MS ºÁÃë³¬ÏŞ²ÅÍ£»ú"£º
+ *   ÔëÉù¼â·åÊÇ¹ÂÁ¢µÄ£¬´Õ²»ÂúÁ¬Ğø´°¿Ú£»ÕæÊµ¶Â×ª/¹ıÁ÷ÊÇ³ÖĞøµÄ£¬10ms ÄÚÇĞ¶Ï¡£
+ *   ãĞÖµ = max(±ê³Æ, 1.5*Êµ²â·å·åÖµ)£¬ÓÃ·å·åÖµ¶ø²»ÊÇ sigma ÍÆËã¡£ */
 #define OC_HARD_NOISE_K         8.0f    /* Ó²ãĞÖµ = max(±ê³Æ, 8*sigma_raw) */
-#define OC_SOFT_NOISE_K         6.0f    /* ÈíãĞÖµ = max(±ê³Æ, 6*sigma_filt) */
+#define OC_SOFT_PP_K            1.5f    /* ÈíãĞÖµ = max(±ê³Æ, 1.5*·å·åÖµ) */
+#define OC_SOFT_HOLD_MS         10u     /* Á¬Ğø³¬ÏŞ¶àÉÙºÁÃë²ÅÅĞ¶Â×ª */
 #define OC_HARD_LIMIT_A         80.0f   /* Ó²ãĞÖµÉÏÏŞ£º³¬¹ıËµÃ÷ÔëÉù´óµ½Ã»·¨ÓÃ */
 #define OC_SOFT_LIMIT_A         45.0f   /* ÈíãĞÖµÉÏÏŞ */
 #define TEMP_MAX_C              85.0f
@@ -157,7 +165,9 @@ static volatile float   s_i_pub[3];     /* ÖĞ¶Ï·¢²¼µÄÂË²¨ºóÈıÏàµçÁ÷£¬Ö÷Ñ­»·¶ÁÕâ¸
 /* Êµ¼ÊÉúĞ§µÄ¹ıÁ÷ãĞÖµ¡£motor_start °´Êµ²âÔëÉùËã³öÀ´ºóĞ´½øÀ´£¬
  * ±£»¤Âß¼­Ö»¶ÁÕâÁ½¸öÖµ£¬²»ÔÙÖ±½ÓÓÃ IPHASE_HARD_A / IPHASE_MAX_A¡£ */
 static volatile float s_oc_hard_a = IPHASE_HARD_A;   /* ÖĞ¶Ï¼¶£¬Ë²Ê±Öµ */
-static volatile float s_oc_soft_a = IPHASE_MAX_A;    /* 1kHz ¼¶£¬ÂË²¨·åÖµ±£³Ö */
+static volatile float s_oc_soft_a = IPHASE_MAX_A;    /* 1kHz ¼¶£¬ÂË²¨Öµ */
+static volatile uint16_t s_oc_hold = 0u;   /* Èí±£»¤Á¬Ğø³¬ÏŞÅÄÊı£¨1kHz ¼Æ£© */
+static volatile float   s_oc_last_a = 0.0f; /* ´¥·¢Í£»úÊ±µÄµçÁ÷£¬Áô¸øÈÕÖ¾ */
 static uint16_t  s_flags        = 0;    /* ¹ÊÕÏÎ» */
 static uint16_t  s_tele_hz      = 10;   /* Ò£²âÆµÂÊ */
 static uint32_t  s_tele_next    = 0;
@@ -564,12 +574,31 @@ static void task_1ms(void)
         if (s_smp.vbus < VBUS_MIN_V){ motor_stop("Ä¸ÏßÇ·Ñ¹");     return; }
         if (s_smp.ibus > IBUS_MAX_A){ motor_stop("Ä¸Ïß¹ıÁ÷");     return; }
         if (s_smp.temp_c > TEMP_MAX_C){ motor_stop("¹¦ÂÊ°å¹ıÎÂ"); return; }
-        /* ÏàµçÁ÷ÓÃÖĞ¶Ï·¢²¼µÄ·åÖµ±£³ÖÖµÅĞ£ºÁù²½»»ÏàÏÂÃ¿ÏàµçÁ÷ÊÇ½»±äµÄ£¬
-         * 50ms µÍÍ¨µÄÆ½¾ùÖµ½Ó½ü 0£¬ÄÃËü×ö±£»¤µÈÓÚÃ»ÓĞ±£»¤¡£ */
-        if (s_ipk > s_oc_soft_a) {
-            s_ipk = 0.0f;
-            motor_stop("ÏàµçÁ÷¹ı´ó(ÒÉËÆ¶Â×ª)");
-            return;
+        /* ÏàµçÁ÷Èí±£»¤£ºÁ¬Ğø OC_SOFT_HOLD_MS ºÁÃë³¬ÏŞ²ÅÍ£»ú¡£
+         *
+         * ÎªÊ²Ã´²»ÓÃ·åÖµ±£³Ö£ºs_ipk È¡µÄÊÇ 50ms ÄÚµÄ×î´óÖµ£¨¼«ÖµÍ³¼Æ£©£¬
+         * ¶ø±¾°åÔëÉùÊÇ²îÄ£ñîºÏµÄ£¨ÏàÁÚ²ÉÑùÏà¹Ø£¬8 µã»¬¶¯Æ½¾ùÑ¹²»ÏÂÈ¥£©£¬
+         * ÔëÉù·å·åÖµ 15.2A ¼ÓÉÏ»»ÏàË²Ì¬¾ÍÄÜÔ½¹ı 20A -- Êµ²âÕæµçÁ÷Ö»ÓĞ 0.8A
+         * £¨IBUS 0.14A / duty 18%£©£¬ÊÇ´¿Îó¶¯×÷¡£
+         * ÔëÉù¼â·åÊÇ¹ÂÁ¢µÄ£¬´Õ²»ÂúÁ¬Ğø´°¿Ú£»ÕæÊµ¶Â×ªÊÇ³ÖĞøµÄ£¬10ms ÄÚÇĞ¶Ï¡£
+         *
+         * ÓÃ s_i_pub£¨µ±Ç°ÂË²¨Öµ£©¶ø²»ÊÇ s_ipk£º
+         * ³ÖĞø³¬ÏŞÒª¿´"ÕâÒ»ÅÄÊÇ·ñÈÔ³¬ÏŞ"£¬·åÖµ±£³Ö»á°ÑËü¶¥ÔÚ¸ßÎ»²»½µ¡£ */
+        {
+            float m = fabsf(s_i_pub[0]);
+            if (fabsf(s_i_pub[1]) > m) m = fabsf(s_i_pub[1]);
+            if (fabsf(s_i_pub[2]) > m) m = fabsf(s_i_pub[2]);
+
+            if (m > s_oc_soft_a) {
+                s_oc_last_a = m;
+                if (++s_oc_hold >= OC_SOFT_HOLD_MS) {
+                    s_oc_hold = 0u;
+                    motor_stop("ÏàµçÁ÷¹ı´ó(ÒÉËÆ¶Â×ª)");
+                    return;
+                }
+            } else {
+                s_oc_hold = 0u;      /* ¶ÏÒ»ÅÄ¾ÍÖØĞÂ¼ÆÊı£¬²»ÀÛ¼Ó */
+            }
         }
     }
 
@@ -770,10 +799,11 @@ static void motor_start(mode_e m)
         }
 
         /* ---- °´Êµ²âÔëÉù¶¨¹ıÁ÷ãĞÖµ ----
-         * ÕâÒ»²½²»ÄÜÊ¡¡£Êµ²â±¾°å 5V/V µµ sigma=5A£¬¶ø±£»¤ÓÃµÄÊÇ 50ms ·åÖµ±£³Ö£¬
-         * 3000 ¸öÑù±¾µÄÔëÉùÆÚÍû·åÖµ¾ÍÊÇ 20A£¬ÕıºÃ×²ÉÏ IPHASE_MAX_A=20A£¬
-         * ½á¹ûÊÇ"Ò»Ê¹ÄÜ¾Í±¨ÏàµçÁ÷¹ı´ó"¶øÄ¸ÏßµçÁ÷Ö»ÓĞ 0.2A¡£
-         * ãĞÖµ¸ú×ÅÔëÉù×ß£¬²Å²»»á°Ñ´¿ÔëÉùµ±³É¶Â×ª¡£ */
+         * Êµ²â±¾°å 5V/V µµ£ºsigma 6A¡¢·å·åÖµ 15.2A£¨191 ¼ÆÊı x 79.5mA£©¡£
+         * ÉÏÒ»°æÈíãĞÖµÓÃ max(20, 6*sigma_filt)£¬¶ø 6*sigma_filt Ö»ÓĞ 13A£¬
+         * ±È¹Ì¶¨Öµ 20A »¹Ğ¡ -> ×ÔÊÊÓ¦µÈÓÚÃ»Ğ´£¬ÈíãĞÖµÈÔÍ£ÔÚ 20A£¬
+         * ÓÚÊÇ"ÔëÉù·åÖµ 15A + »»ÏàË²Ì¬"¾ÍÄÜÎóÍ£»ú£¬¶øÕæµçÁ÷Ö»ÓĞ 0.8A¡£
+         * ÏÖÔÚÈíãĞÖµ°´·å·åÖµ¶¨£¬²¢ÇÒÅĞ¾İ¸ÄÎª"Á¬Ğø³¬ÏŞ"¡£ */
         {
             float sg_a = ADC_CountsToAmp(sg[0]);
             float sa = ADC_CountsToAmp(sg[1]);
@@ -781,20 +811,25 @@ static void motor_start(mode_e m)
             if (sa > sg_a) sg_a = sa;
             if (sc > sg_a) sg_a = sc;
 
-            float sg_filt = sg_a / sqrtf((float)ADC_IPH_AVG_N);
+            float pp_a = ADC_CountsToAmp(sp[0]);
+            float pb = ADC_CountsToAmp(sp[1]);
+            float pc = ADC_CountsToAmp(sp[2]);
+            if (pb > pp_a) pp_a = pb;
+            if (pc > pp_a) pp_a = pc;
 
             float hard = IPHASE_HARD_A;
             float soft = IPHASE_MAX_A;
-            if (OC_HARD_NOISE_K * sg_a   > hard) hard = OC_HARD_NOISE_K * sg_a;
-            if (OC_SOFT_NOISE_K * sg_filt > soft) soft = OC_SOFT_NOISE_K * sg_filt;
+            if (OC_HARD_NOISE_K * sg_a > hard) hard = OC_HARD_NOISE_K * sg_a;
+            if (OC_SOFT_PP_K * pp_a   > soft) soft = OC_SOFT_PP_K * pp_a;
 
-            printf("[±£»¤] ÔëÉù ¦Ò=%.2fA -> %u µãÆ½¾ùºó %.2fA£»¹ıÁ÷ãĞÖµ Ó²%.1fA / Èí%.1fA\r\n",
-                   sg_a, (unsigned)ADC_IPH_AVG_N, sg_filt, hard, soft);
+            printf("[±£»¤] ÔëÉù ¦Ò=%.2fA ·å·åÖµ=%.2fA£»¹ıÁ÷ãĞÖµ Ó²%.1fA(Ë²Ê±) / "
+                   "Èí%.1fA(Á¬Ğø%ums)\r\n",
+                   sg_a, pp_a, hard, soft, (unsigned)OC_SOFT_HOLD_MS);
 
             if (hard > OC_HARD_LIMIT_A || soft > OC_SOFT_LIMIT_A) {
                 DRV_Disable();
-                printf("[Æô¶¯Ê§°Ü] ÔëÉùÌ«´ó£¨¦Ò=%.2fA£©£¬¹ıÁ÷ãĞÖµÒªÌ§µ½ Ó²%.1fA / Èí%.1fA ²Å²»Îó¶¯×÷£¬\r\n",
-                       sg_a, hard, soft);
+                printf("[Æô¶¯Ê§°Ü] ÔëÉùÌ«´ó£¨¦Ò=%.2fA ·å·åÖµ=%.2fA£©£¬¹ıÁ÷ãĞÖµÒªÌ§µ½ "
+                       "Ó²%.1fA / Èí%.1fA ²Å²»Îó¶¯×÷£¬\r\n", sg_a, pp_a, hard, soft);
                 printf("           ÒÑ³¬¹ıÉÏÏŞ %.0fA / %.0fA -- ÕâÖÖ×´Ì¬ÏÂµçÁ÷±£»¤µÈÓÚÃ»ÓĞ¡£\r\n",
                        OC_HARD_LIMIT_A, OC_SOFT_LIMIT_A);
                 printf("           ½â¾ö£º²ğ R47 »» 20V/V µµ£¨Í¬ÑùÔëÉùÕÛºÏµçÁ÷½µµ½ 1/4£¬Á¿³Ì ¡À41A ¹»ÓÃ£©\r\n");
@@ -803,6 +838,7 @@ static void motor_start(mode_e m)
 
             s_oc_hard_a = hard;
             s_oc_soft_a = soft;
+            s_oc_hold  = 0u;
         }
         for (uint8_t i = 0; i < 3u; i++) {
             if (off_v[i] < ADC_MID_LO_V || off_v[i] > ADC_MID_HI_V) {
@@ -880,6 +916,13 @@ static void motor_stop(const char *why)
     Hall_Reset();
 
     printf("[Í£»ú] Ô­Òò: %s\r\n", why);
+    /* Í£»úÏÖ³¡£º·ÖÇå"Õæ¹ıÁ÷"ºÍ"ÔëÉùÎó¶¯×÷"£¬²»È»Ã¿´Î¶¼Ö»ÄÜ²Â¡£
+     * ÏàµçÁ÷ÊÇÂË²¨Öµ£¬s_ipk ÊÇ·åÖµ±£³Ö£¬duty ÊÇµ±Ê±µÄÕ¼¿Õ±È¡£ */
+    printf("       ÏÖ³¡: IA=%.2f IB=%.2f IC=%.2f A | ·åÖµ±£³Ö=%.2fA | duty=%.0f%% | "
+           "IBUS=%.2fA | ãĞÖµ Ó²%.1f/Èí%.1fA Á¬Ğø%ums\r\n",
+           s_i_pub[0], s_i_pub[1], s_i_pub[2], s_ipk,
+           s_duty * 100.0f, s_smp.ibus, s_oc_hard_a, s_oc_soft_a,
+           (unsigned)OC_SOFT_HOLD_MS);
     /* ÔÙ·¢Ò»Ìõ»úÆ÷¿É¶ÁµÄÍ£»úÊÂ¼ş£ºÉÏÎ»»ú£¨ÓÈÆäÊÇ×Ô¶¯²âÊÔ£©¿¿ËüÅĞ¶Ï
      * "ÊÇ±£»¤¶¯×÷Í£µÄ"»¹ÊÇ"»¹ÔÚÅÜ"£¬²»ÄÜÖ»¿¿½âÎöÖĞÎÄ printf¡£ */
     PROTO_Event(9, "stop");

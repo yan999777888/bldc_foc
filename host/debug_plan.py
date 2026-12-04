@@ -635,16 +635,37 @@ def t_current_shape(m: MotorController) -> Result:
     m.stop()
     if len(states) < 20:
         return False, f"50Hz 下 2 秒只收到 {len(states)} 帧，先解决通信。"
+
+    # 先确认采到的确实是"在跑"的帧。
+    # 上一版没有这一步，采到的是停机帧（ia/ib/ic 全 0），判据直接 0% 通过率，
+    # 看起来像"波形不对"，实际是采集窗口错了。
+    running = [s for s in states if s.mode != 0]
+    if len(running) < 20:
+        modes = sorted({s.mode for s in states})
+        return False, (f"采到 {len(states)} 帧里只有 {len(running)} 帧在运行"
+                       f"（mode={modes}）。电机没转起来或已停机，"
+                       "这不是波形问题 -- 先看 3.1 / 4.1。")
+
+    # 判据用比值而不是绝对阈值：悬空相的读数是纯噪声，
+    # 本板 5V/V 档噪声 σ≈6A（峰峰值 15A），悬空相天然就有 1~2A。
+    # 用"最小相 < 1.5A"这种绝对阈值，等于拿噪声当故障。
     good = 0
-    for s in states:
+    for s in running:
         m1, m3 = s.ipeak, s.i_min_phase
-        if m1 > 1.0 and m3 < max(1.5, 0.35 * m1):
+        if m1 > 2.0 and m3 < 0.5 * m1:
             good += 1
-    ratio = good / len(states)
+    ratio = good / len(running)
     ok = ratio >= 0.70
-    peak = _stats([s.ipeak for s in states])[0]
-    return ok, (f"{len(states)} 帧中 {good} 帧满足『两相导通、一相悬空』"
-                f"（{ratio * 100:.0f}%，判据 ≥70%），平均相电流 {peak:.2f}A。")
+    peak = _stats([s.ipeak for s in running])[0]
+    duty = _stats([s.duty for s in running])[0]
+    rpm = _stats([s.rpm for s in running])[0]
+    tail = ""
+    if not ok:
+        tail = (f" 导通相 {peak:.2f}A、占空比 {duty * 100:.0f}%、转速 {rpm:.0f}rpm。"
+                "悬空相没接近 0 的常见原因：采样点落在上桥导通段，"
+                "或 IOUT 三根线接错相序。")
+    return ok, (f"{len(running)} 帧中 {good} 帧满足『两相导通、一相悬空』"
+                f"（{ratio * 100:.0f}%，判据 ≥70%），平均相电流 {peak:.2f}A。{tail}")
 
 
 def t_bus_consistency(m: MotorController) -> Result:

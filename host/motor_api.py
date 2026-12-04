@@ -363,10 +363,18 @@ class MotorController:
         """采集一段时间的遥测，返回 (状态列表, 非遥测行列表)。
 
         非遥测行里包含 `$E,...` 事件和固件的中文 printf，排查问题时很有用。
+
+        开头必须 flush：调用方通常刚做完别的动作（比如等电机软起动），
+        这期间串口里已经堆了几百帧旧遥测。不清掉的话，2 秒的采集窗口里
+        会混进大量"上一阶段"的帧 -- 实测 50Hz 采 2 秒本该 100 帧，
+        却收到 1495 帧，且全是 mode=0 的停机帧（ia/ib/ic 都是 0），
+        导致"三相电流形态"判据误判失败。
         """
         if rate_hz:
             self.set_rate(rate_hz)
             time.sleep(0.05)
+        self.flush_input()
+
         states: List[MotorState] = []
         others: List[str] = []
         t_end = time.time() + seconds

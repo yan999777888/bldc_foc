@@ -18,6 +18,7 @@
 #include "main.h"
 #include "bsp_pinmap.h"
 #include "bsp_time.h"
+
 #include "bsp_hall.h"
 #include "bsp_drv8353.h"
 #include "bsp_adc.h"
@@ -504,6 +505,10 @@ void MOTOR_FastTick(void)
         }
     } else {
         s_i_pub[0] = s_i_pub[1] = s_i_pub[2] = 0.0f;
+        /* 原来这里既不更新也不衰减 s_ipk：一旦连续几拍读到不自洽的数据，
+         * 峰值就永久冻结在那个瞬态值上，1kHz 任务随后按它判过流 -> 误停机。
+         * 实测现象：IBUS 只有 0.2A 却报"相电流过大(疑似堵转)"。 */
+        s_ipk *= 0.999f;
     }
 
     Hall_Sample();                  /* 霍尔状态机（20kHz 采样 + 连续确认） */
@@ -708,12 +713,39 @@ static void motor_start(mode_e m)
      * 所以必须在"已使能 + 占空比 0 + 电机静止"这个真实的零电流状态下重标一次。 */
     ADC_CalibrateOffset(32);
 
-    /* 等一等再取打印值：放大器刚从 sleep 醒来时输出还在往 1.65V 中点爬，
-     * 立刻取会打到建立过程中的瞬时值（实测能显示 ±3A），看着像标定失败，
-     * 其实运行起来是 0。 */
-    HAL_Delay(100);
+    /* 零点可信度检查 —— 上一版完全没有这一步。
+     * 垃圾零点会一路带进电流环和保护，表现为"母线只有 0.2A 却报相电流过大"。
+     * 现在标定不可信、或者零点明显不在中点，直接拒绝启动。 */
+    {
+        float    off_v[3];
+        uint16_t sp[3];
+        uint8_t  plausible = 0u;
+        ADC_GetCalInfo(off_v, sp, &plausible);
+
+        printf("[标定] 使能后零点电压: IA=%.3fV IB=%.3fV IC=%.3fV (应≈1.65V)"
+               "  原始码峰峰值=%u/%u/%u 计数\r\n",
+               off_v[0], off_v[1], off_v[2], sp[0], sp[1], sp[2]);
+
+        if (!plausible) {
+            DRV_Disable();
+            printf("[启动失败] 标定不可信：三相原始码互相差太多，或有效样本不足\r\n");
+            printf("           发 E 做\"只使能\"诊断，看三相原始码是否稳定在 2000 附近\r\n");
+            return;
+        }
+        for (uint8_t i = 0; i < 3u; i++) {
+            if (off_v[i] < ADC_MID_LO_V || off_v[i] > ADC_MID_HI_V) {
+                DRV_Disable();
+                printf("[启动失败] 第%c相零点 %.3fV 不在 %.2f~%.2fV 内\r\n",
+                       (char)('A' + i), off_v[i], ADC_MID_LO_V, ADC_MID_HI_V);
+                printf("           电流放大器没建立 / 3.3V 参考没起来 / 通道损坏\r\n");
+                return;
+            }
+        }
+    }
+
+    HAL_Delay(50);
     ADC_GetSample(&s_smp);
-    printf("[标定] 使能后重标零点: IA=%.3fA IB=%.3fA IC=%.3fA (应接近 0)\r\n",
+    printf("[标定] 标定后静止读数: IA=%.3fA IB=%.3fA IC=%.3fA (应接近 0)\r\n",
            s_smp.iout_a, s_smp.iout_b, s_smp.iout_c);
 
     if (m == MODE_HALL) {
@@ -1009,6 +1041,49 @@ static void task_cmd(void)
                cur[ADC_CUR_IOUTA], cur[ADC_CUR_IOUTB], cur[ADC_CUR_IOUTC], cur[ADC_CUR_VREF],
                slow[ADC_SLOW_CBUS], slow[ADC_SLOW_VBUS], slow[ADC_SLOW_NTC],
                (unsigned)DRV_GetStep());
+        break;
+    }
+
+    case CMD_EN_DIAG: {
+        /* 只使能、不开栅极、不进任何模式。
+         *
+         * 为什么需要它：之前所有的 D 诊断都是在停机态发的，EN=0 时 DRV8353 在睡眠，
+         * 电流放大器输出被拉低到 0V，原始码本来就接近 0 —— 那种数据不能用来判断零点。
+         * 而一进正常模式就可能被保护误停机，于是"使能后模拟量到底长什么样"
+         * 这块数据一直拿不到。这里把 EN 拉高、栅极保持全关（电机不会有任何电流），
+         * 连打 20 组原始码，1 秒内就能定性。 */
+        uint16_t cur[ADC_CUR_NUM], slow[ADC_SLOW_NUM];
+
+        g_mode        = MODE_STOP;      /* 停机态：保护与电流环都不动作 */
+        s_duty        = 0.0f;
+        s_duty_target = 0.0f;
+        s_ipk         = 0.0f;
+        DRV_SetDuty(0.0f);
+        DRV_Coast();
+        TIME_DelayUs(20000);
+
+        printf("[使能诊断] 开始：EN 拉高，栅极保持全关，电机不会有任何电流\r\n");
+        printf("[使能诊断] 使能前 nFAULT=%s\r\n", DRV_IsFault() ? "低(故障)" : "高(正常)");
+        DRV_Enable();
+
+        for (uint8_t k = 0; k < 20u; k++) {
+            HAL_Delay(50);
+            ADC_GetRawCodes(cur, slow);
+            printf("[使能诊断] t=%4ums nFAULT=%s EN=%u | IA=%4u IB=%4u IC=%4u VREF=%4u"
+                   " | CBUS=%4u VBUS=%4u NTC=%4u\r\n",
+                   (unsigned)(k * 50u + 50u),
+                   DRV_IsFault() ? "低" : "高", (unsigned)DRV_IsEnabled(),
+                   cur[ADC_CUR_IOUTA], cur[ADC_CUR_IOUTB], cur[ADC_CUR_IOUTC],
+                   cur[ADC_CUR_VREF],
+                   slow[ADC_SLOW_CBUS], slow[ADC_SLOW_VBUS], slow[ADC_SLOW_NTC]);
+        }
+
+        DRV_Disable();
+        printf("[使能诊断] 结束，EN 已拉低。判读：\r\n");
+        printf("           三相原始码应稳定在 VREF/2 ≈ 2048 附近，且三路彼此接近\r\n");
+        printf("           仍接近 0   -> 放大器没工作 / 3.3V 参考没建立\r\n");
+        printf("           乱跳       -> 输入悬空或接触不良\r\n");
+        printf("           nFAULT=低  -> 驱动芯片在报故障，查相线短路/自举电容/供电\r\n");
         break;
     }
 

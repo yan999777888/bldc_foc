@@ -46,8 +46,18 @@ typedef struct {
 
 void  ADC_Init(void);
 
-/* 停机状态下调用：采 n 次求平均，作为三相电流零点（理论 VREF/2 ≈ 1.65V） */
+/* 停机状态下调用：采 n 次求平均，作为三相电流零点（理论 VREF/2 ≈ 1.65V）。
+ * 内部会丢弃三相原始码互相差太多的样本；有效样本不足一半时
+ * 保持"未标定"状态，调用方应据此拒绝启动。 */
 void  ADC_CalibrateOffset(uint16_t n);
+
+/* 已使能时放大器输出中点应为 VREF/2 ≈ 1.65V；
+ * 偏离这个窗口说明放大器没建立或已损坏，不能带病运行。 */
+#define ADC_MID_LO_V   1.40f
+#define ADC_MID_HI_V   1.90f
+
+/* 读最近一次标定的结果：三个零点电压、标定期间原始码峰峰值、是否可信 */
+void  ADC_GetCalInfo(float *off_v, uint16_t *spread, uint8_t *plausible);
 
 /* 取一份最新样本（含 50ms 低通，用于显示与慢速保护） */
 void  ADC_GetSample(drv_sample_t *out);

@@ -224,10 +224,30 @@ class FakeSerial:
         elif c == "B":
             self.ki = v / 1000000.0
         elif c == "D":
-            self._buf += (f"[诊断] 电流有效=1  I={int(self.ipeak * 1000)}/0/0 mA  峰值=0mA\n"
-                          f"[诊断] 原始码 IA=2048 IB=2048 IC=2048 VREF=3300 | "
+            # 固件行为：read_currents_now() 在 EN=0 时直接返回 0，
+            # 所以"电流有效"其实就是 DRV_IsEnabled()，停机态必然是 0。
+            en = 1 if self.mode != 0 else 0
+            self._buf += (f"[诊断] 电流有效={en}  I={int(self.ipeak * 1000 * en)}/0/0 mA  "
+                          f"峰值={int(self.ipeak * 1000 * en)}mA\n"
+                          f"[诊断] 原始码 IA=2048 IB=2048 IC=2048 VREF=1512 | "
                           f"CBUS=0 VBUS=1043 NTC=1871 | step=0\n").encode("gb2312",
                                                                          errors="replace")
+        elif c == "E":
+            # 只使能不开栅极：连打 20 组原始码。栅极全关，电机不会有电流，
+            # 三相原始码应稳定在 VREF/2 ≈ 2048 附近。
+            self.mode = 0
+            self.duty = 0.0
+            self._buf += "[使能诊断] 开始：EN 拉高，栅极保持全关，电机不会有任何电流\n".encode(
+                "gb2312", errors="replace")
+            self._buf += "[使能诊断] 使能前 nFAULT=高(正常)\n".encode(
+                "gb2312", errors="replace")
+            for k in range(20):
+                self._buf += (
+                    f"[使能诊断] t={(k + 1) * 50:4d}ms nFAULT=高 EN=1 | "
+                    f"IA=2046 IB=2051 IC=2049 VREF=1512 | "
+                    f"CBUS=   3 VBUS=1043 NTC=1871\n").encode("gb2312", errors="replace")
+            self._buf += "[使能诊断] 结束，EN 已拉低。判读：\n".encode(
+                "gb2312", errors="replace")
         elif c == "I":
             self._buf += b"$I,1.5,3267,4,Dec  1 2026,23:30:00\n"
         elif c == "?":

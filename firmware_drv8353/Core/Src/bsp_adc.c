@@ -64,6 +64,11 @@ static uint8_t s_lpf_init = 0;
 /* 最近一次自洽的三相电流，读缓冲失败时沿用它 */
 static float s_cur_last[3];
 
+/* 标定结果的可信度。spread = 标定期间每相原始码的峰峰值（计数）。
+ * 放大器正常建立时只有几个计数；输入悬空或没建立时会是几十上百。 */
+static uint16_t s_cal_spread[3];
+static uint8_t  s_cal_plausible = 0;
+
 #define ADC_VREF_NOMINAL 3.3f
 #define R_SHUNT_OHM     0.002f
 /* ★★★ 改了板上的 GAIN 跳线电阻，必须同步改这里 ★★★
@@ -85,6 +90,13 @@ static float s_cur_last[3];
 
 /* 三相之和超过这个值就认为读到了"半更新"的缓冲（正常应≈0） */
 #define ADC_SUM_SANITY_A  25.0f
+
+/* 标定可信度：
+ *   1) 三相放大器输出的是同一个参考的中点，原始码应当彼此接近。
+ *      某一拍三路互相差很多，说明读到的是悬空/半更新数据，丢弃。
+ *   2) 有效样本不足一半，就认为零点不可信。 */
+#define ADC_CAL_MAX_SPREAD  64u      /* 单拍三相原始码允许的最大差值（计数） */
+#define ADC_CAL_MIN_VALID   2u       /* 至少要有一半样本有效 */
 
 /* VREFINT 的出厂校准值（3.3V 供电、25℃ 时的 ADC 读数） */
 #define VREFINT_CAL_PTR    ((volatile uint16_t *)0x1FFF7A2AU)
@@ -195,30 +207,107 @@ void ADC_Init(void)
     adc_measure_vdda();
 }
 
+/* ---------------- 原子快照 ---------------- */
+
+/* 一次性读出快通道三相原始码。
+ *
+ * 为什么必须做快照：CC4 每 50us 触发一轮 4 路转换（约 29us），
+ * DMA 随时会覆盖 s_cur_raw[]。分三次读不是原子的，
+ * 可能 A 来自第 N 轮、B 来自第 N+1 轮 -- 三相之间就凑不出自洽关系了。
+ * 连读两遍直到两遍完全一致才采纳，最多多试几次。
+ * 代价只有几十个时钟周期（<0.2us），对 20kHz 中断完全无所谓。 */
+static void snap_cur3(uint16_t *a, uint16_t *b, uint16_t *c)
+{
+    for (uint8_t try = 0; try < 4u; try++) {
+        uint16_t a1 = s_cur_raw[ADC_CUR_IOUTA];
+        uint16_t b1 = s_cur_raw[ADC_CUR_IOUTB];
+        uint16_t c1 = s_cur_raw[ADC_CUR_IOUTC];
+        uint16_t a2 = s_cur_raw[ADC_CUR_IOUTA];
+        uint16_t b2 = s_cur_raw[ADC_CUR_IOUTB];
+        uint16_t c2 = s_cur_raw[ADC_CUR_IOUTC];
+        if (a1 == a2 && b1 == b2 && c1 == c2) {
+            *a = a1; *b = b1; *c = c1;
+            return;
+        }
+    }
+    /* 四次都没对上：DMA 正在密集写这一段。宁可用最后一组，
+     * 也不要让调用方拿到"A 新 B 旧"的拼接结果。 */
+    *a = s_cur_raw[ADC_CUR_IOUTA];
+    *b = s_cur_raw[ADC_CUR_IOUTB];
+    *c = s_cur_raw[ADC_CUR_IOUTC];
+}
+
+void ADC_GetCalInfo(float *off_v, uint16_t *spread, uint8_t *plausible)
+{
+    if (off_v)    { off_v[0] = s_off[0]; off_v[1] = s_off[1]; off_v[2] = s_off[2]; }
+    if (spread)   { spread[0] = s_cal_spread[0]; spread[1] = s_cal_spread[1]; spread[2] = s_cal_spread[2]; }
+    if (plausible){ *plausible = s_cal_plausible; }
+}
+
 /* ---------------- 标定 ---------------- */
 
 void ADC_CalibrateOffset(uint16_t n)
 {
     if (n == 0u) return;
 
-    float sa = 0.0f, sb = 0.0f, sc = 0.0f, sb_bus = 0.0f;
+    uint16_t ra, rb, rc;
+    uint32_t sa = 0u, sb = 0u, sc = 0u;
+    uint16_t mn[3] = {0xFFFFu, 0xFFFFu, 0xFFFFu};
+    uint16_t mx[3] = {0u, 0u, 0u};
+    uint16_t ok_n = 0u;
+
+    /* 标定期间先作废：这一轮的读数一律无效，
+     * 否则主循环/中断会拿着"半新半旧"的零点去算电流。 */
+    s_offset_ok    = 0;
+    s_cal_plausible = 0;
+
     for (uint16_t i = 0; i < n; i++) {
-        /* 快通道由 PWM 触发，20kHz 刷新，直接读就是最新的 */
-        sa += raw_to_v(s_cur_raw[ADC_CUR_IOUTA]);
-        sb += raw_to_v(s_cur_raw[ADC_CUR_IOUTB]);
-        sc += raw_to_v(s_cur_raw[ADC_CUR_IOUTC]);
-        sb_bus += raw_to_v(s_slow_raw[ADC_SLOW_CBUS]);
+        snap_cur3(&ra, &rb, &rc);
+
+        /* 三路放大器的中点是同一个参考，原始码应当彼此接近。
+         * 差得离谱 = 这一拍读到的是悬空或半更新数据，直接丢掉。
+         * （实测：EN=0 悬空时三路能在 0 ~ 94 计数之间乱跳。） */
+        uint16_t hi = ra; if (rb > hi) hi = rb; if (rc > hi) hi = rc;
+        uint16_t lo = ra; if (rb < lo) lo = rb; if (rc < lo) lo = rc;
+        if ((uint16_t)(hi - lo) > ADC_CAL_MAX_SPREAD) {
+            HAL_Delay(2);
+            continue;
+        }
+
+        sa += ra; sb += rb; sc += rc;
+        if (ra < mn[0]) mn[0] = ra;  if (ra > mx[0]) mx[0] = ra;
+        if (rb < mn[1]) mn[1] = rb;  if (rb > mx[1]) mx[1] = rb;
+        if (rc < mn[2]) mn[2] = rc;  if (rc > mx[2]) mx[2] = rc;
+        ok_n++;
         HAL_Delay(2);
     }
-    s_off[0] = sa / (float)n;
-    s_off[1] = sb / (float)n;
-    s_off[2] = sc / (float)n;
-    s_off_bus = sb_bus / (float)n;
-    s_offset_ok = 1;
-    s_lpf_init  = 0;            /* 归零了，滤波器重新起步，免得旧值漂 */
-    s_cur_last[0] = s_cur_last[1] = s_cur_last[2] = 0.0f;
-}
 
+    s_off_bus = raw_to_v(s_slow_raw[ADC_SLOW_CBUS]);
+    s_lpf_init = 0;
+    s_cur_last[0] = s_cur_last[1] = s_cur_last[2] = 0.0f;
+
+    if (ok_n < (uint16_t)(n / ADC_CAL_MIN_VALID) || ok_n == 0u) {
+        /* 有效样本不够：保持"未标定"状态。
+         * 上一版没有这个分支 -- 垃圾零点会被照单全收，一路带进电流环和保护，
+         * 表现是"IBUS 只有 0.2A 却报相电流过大"。 */
+        s_cal_spread[0] = s_cal_spread[1] = s_cal_spread[2] = 0xFFFFu;
+        return;
+    }
+
+    s_off[0] = raw_to_v((uint16_t)(sa / ok_n));
+    s_off[1] = raw_to_v((uint16_t)(sb / ok_n));
+    s_off[2] = raw_to_v((uint16_t)(sc / ok_n));
+
+    for (uint8_t i = 0; i < 3u; i++) {
+        s_cal_spread[i] = (uint16_t)(mx[i] - mn[i]);
+    }
+
+    /* 绝对电平是否合理（必须接近 VREF/2）由 motor_start 去判：
+     * EN=0 时 DRV8353 睡眠，输出被拉低到 0V，零点本来就该是 0，
+     * 所以这里不能一刀切地要求 1.65V。 */
+    s_cal_plausible = 1u;
+    s_offset_ok     = 1u;
+}
 /* ---------------- 采样 ---------------- */
 
 /* 启动一次快通道转换（三相电流 + VREFINT）。
@@ -239,12 +328,11 @@ void ADC_StartFastScan(void)
 
 uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
 {
-    /* 先把三个原始码一次性读出来：
-     * CC4 同时触发 ADC 和中断，进中断时缓冲里还是上一周期的完整数据，
-     * 但 1.3us 后就会被本轮第一路转换覆盖，所以必须先取快照再算。 */
-    uint16_t ra = s_cur_raw[ADC_CUR_IOUTA];
-    uint16_t rb = s_cur_raw[ADC_CUR_IOUTB];
-    uint16_t rc = s_cur_raw[ADC_CUR_IOUTC];
+    /* 必须取原子快照：分三次裸读 s_cur_raw[] 可能拿到
+     * "A 来自第 N 轮、B 来自第 N+1 轮"的拼接结果，
+     * 三相之和就不再自洽，会被下面的 sanity 判成无效。 */
+    uint16_t ra, rb, rc;
+    snap_cur3(&ra, &rb, &rc);
 
     if (!s_offset_ok) {
         *ia = *ib = *ic = 0.0f;
@@ -273,9 +361,12 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
 
 void ADC_GetRawCodes(uint16_t *cur, uint16_t *slow)
 {
-    for (uint8_t i = 0; i < ADC_CUR_NUM; i++) {
-        cur[i] = s_cur_raw[i];
-    }
+    uint16_t ra, rb, rc;
+    snap_cur3(&ra, &rb, &rc);
+    cur[ADC_CUR_IOUTA] = ra;
+    cur[ADC_CUR_IOUTB] = rb;
+    cur[ADC_CUR_IOUTC] = rc;
+    cur[ADC_CUR_VREF]  = s_cur_raw[ADC_CUR_VREF];
     for (uint8_t i = 0; i < ADC_SLOW_NUM; i++) {
         slow[i] = s_slow_raw[i];
     }

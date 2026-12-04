@@ -36,6 +36,7 @@ typedef enum {
     CMD_STOP,       /* X         停机 */
     CMD_DIAG,       /* D         打印一次瞬时采样（诊断采样链路） */
     CMD_INFO,       /* I         固件信息（版本 / VDDA / 极对数 / 编译时间） */
+    CMD_EN_DIAG,    /* E         只使能不开栅极，连打原始码（诊断模拟量链路） */
     CMD_KP,         /* A <kp*1000> 电流环 Kp 在线整定 */
     CMD_KI,         /* B <ki*1e6>  电流环 Ki 在线整定 */
     CMD_BAD

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
@@ -111,12 +112,18 @@ PLAN: List[Step] = [
         sid="1.4", group="1 电源与模拟量",
         title="相电流零点（使能后）",
         purpose="DRV8353 的电流放大器在 ENABLE=0 时是关断的，输出 0V 不是 1.65V 中点。"
-                "必须在使能后重标零点，否则三相会凭空读出上百安。",
-        how="点『执行』（会进入力矩模式、目标 0A，驱动器使能但不转）。",
-        expect="使能后静止，三相最大 |I| ≤0.8A。",
-        hint="偏几安：放大器失调大或零点标定被打断。先重跑一次；仍偏就查 IOUT 三根线是否接对。",
+                "必须在使能后重标零点，否则三相会凭空读出上百安。"
+                "本步先跑『只使能、不开栅极』诊断拿原始码，再判零点。",
+        how="点『执行』（发 E 命令：EN 拉高、栅极全关、连打 20 组原始码，电机不会有任何电流）。",
+        expect="三相原始码都落在 1.40~1.90V（即 1760~2390 计数）且三路彼此接近；"
+               "随后力矩模式 Q0 下三相最大 |I| ≤0.8A。",
+        hint="原始码接近 0：放大器没工作 / 3.3V 参考没建立。"
+             "乱跳：IOUT 三根线悬空或接触不良。"
+             "nFAULT=低：驱动芯片在报故障，查相线短路、自举电容、供电。"
+             "注意 5V/V 档位下 1 计数 = 81mA，判据 0.8A 只有 10 个计数，"
+             "噪声稍大就会误判失败——所以原始码判据才是主判据。",
         auto="t_iphase_zero",
-        safety="会短暂使能驱动器，电机应保持静止；首次做请架空电机。",
+        safety="会短暂使能驱动器但栅极全关，电机不会通电；仍建议首次做时架空电机。",
     ),
     Step(
         sid="1.5", group="1 电源与模拟量",
@@ -428,15 +435,93 @@ def t_ibus_zero(m: MotorController) -> Result:
 
 
 def t_iphase_zero(m: MotorController) -> Result:
-    m.set_torque(0)                     # 进力矩模式、目标 0A，驱动器使能并重标零点
+    """先跑『只使能不开栅极』拿原始码，再判零点。
+
+    为什么不能直接用遥测里的相电流判：
+      1) 停机态（EN=0）时放大器输出被拉到 0V，原始码本来就接近 0，
+         那种数据不能用来判断零点 —— 之前几轮 D 诊断全是在停机态发的，白跑。
+      2) 板上 R47=0Ω → 5V/V → 81mA/LSB，0.8A 只有 10 个计数，
+         噪声稍大就误判失败，而真故障（比如零点偏 100 计数）反而不一定触发。
+    所以主判据改成原始码对应的电压：使能后应在 VREF/2 ≈ 1.65V 附近。
+    """
+    m.stop()
+    time.sleep(0.3)
+    m.flush_input()
+
+    # ---- 第一段：E 命令，只使能不开栅极，连打 20 组原始码 ----
+    m.enable_diag()
+    lines: List[str] = []
+    t_end = time.time() + 2.0
+    while time.time() < t_end:
+        lines.extend(m.poll_lines(0.1))
+        if sum(1 for x in lines if x.startswith("[使能诊断] t=")) >= 20:
+            break
+
+    samples = []
+    for ln in lines:
+        mt = re.search(
+            r"\[使能诊断\] t=\s*\d+ms nFAULT=(\S+) EN=(\d+) \| IA=\s*(\d+) IB=\s*(\d+) "
+            r"IC=\s*(\d+) VREF=\s*(\d+)", ln)
+        if mt:
+            samples.append({
+                "fault": mt.group(1), "en": int(mt.group(2)),
+                "ia": int(mt.group(3)), "ib": int(mt.group(4)),
+                "ic": int(mt.group(5)), "vref": int(mt.group(6)),
+            })
+
+    if len(samples) < 3:
+        return False, ("没收到 [使能诊断] 原始码行（收到 %d 行）。"
+                       "固件可能还没烧新版本 —— 本步需要支持 E 命令的固件。"
+                       "固件日志：%s" % (len(lines), " | ".join(lines[-4:])))
+
+    if any(s["fault"] == "低" for s in samples):
+        return False, ("使能后 nFAULT 被拉低：驱动芯片在报故障。"
+                       "查相线是否短路、自举电容、功率板供电。")
+
+    if any(s["en"] == 0 for s in samples):
+        return False, "使能诊断期间 EN 被拉低了，驱动芯片自己退出了。"
+
+    # ---- 第二段：换算成电压判零点 ----
+    vdda = 3.3
+    info = m.read_info()
+    if info is not None and 2.7 < info.vdda < 3.6:
+        vdda = info.vdda
+
+    def to_v(raw: int) -> float:
+        return raw * vdda / 4095.0
+
+    worst = []
+    for key in ("ia", "ib", "ic"):
+        vals = [s[key] for s in samples]
+        worst.append((key, to_v(min(vals)), to_v(max(vals)), max(vals) - min(vals)))
+
+    bad = [(k, lo, hi) for (k, lo, hi, sp) in worst if lo < 1.40 or hi > 1.90]
+    if bad:
+        detail = "，".join(f"{k.upper()}={lo:.3f}~{hi:.3f}V" for (k, lo, hi) in bad)
+        return False, (f"使能后三相零点电压不在 1.40~1.90V：{detail}。"
+                       "接近 0 = 放大器没工作或 3.3V 参考没建立；"
+                       "接近 3.3V = 放大器输出顶到轨。")
+
+    spread = max(sp for (_, _, _, sp) in worst)
+    if spread > 120:
+        return False, (f"使能后三相原始码在抖动（最大峰峰值 {spread} 计数 ≈ "
+                       f"{spread * vdda / 4095.0:.3f}V）：IOUT 线路悬空或接触不良。")
+
+    # ---- 第三段：正常进力矩模式，看标定后的读数 ----
+    m.set_torque(0)
     time.sleep(1.4)
     states, _ = m.collect(1.5)
     m.stop()
     if not states:
-        return False, "没收到遥测帧。"
+        return False, "零点电压正常，但力矩模式没收到遥测帧。"
+
     pk = max(s.ipeak for s in states)
-    ok = pk <= 0.8
-    return ok, f"使能后静止，三相最大 |I| = {pk:.2f}A。判据 ≤0.8A。"
+    vtxt = "，".join(f"{k.upper()}={lo:.3f}V" for (k, lo, hi, sp) in worst)
+    if pk > 0.8:
+        return False, (f"零点电压正常（{vtxt}），但 Q0 下三相最大 |I| = {pk:.2f}A，超判据 0.8A。"
+                       f"5V/V 档位下 0.8A 只有 10 个计数，先发 D 看原始码抖动再定。")
+    return True, (f"使能后零点 {vtxt}（在 1.40~1.90V 内，抖动 ≤{spread} 计数），"
+                  f"Q0 下三相最大 |I| = {pk:.2f}A。")
 
 
 def t_vdda(m: MotorController) -> Result:

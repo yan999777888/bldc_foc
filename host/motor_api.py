@@ -348,6 +348,15 @@ class MotorController:
     def diag(self) -> None:
         self.send("D")
 
+    def enable_diag(self) -> None:
+        """只使能驱动芯片、不开栅极，让固件连打 20 组原始码（约 1 秒）。
+
+        EN=0 时 DRV8353 在睡眠，电流放大器输出被拉到 0V，原始码本来就接近 0，
+        所以停机态的 D 诊断不能用来判断零点。这个命令专门补"使能后"那块数据，
+        且栅极保持全关，电机不会有任何电流，安全。
+        """
+        self.send("E")
+
     # -------------------------------------------------- 高级
     def collect(self, seconds: float, rate_hz: Optional[int] = None
                 ) -> Tuple[List[MotorState], List[str]]:

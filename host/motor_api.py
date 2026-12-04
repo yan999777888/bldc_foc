@@ -256,8 +256,9 @@ class MotorController:
             self._buf += chunk
         while b"\n" in self._buf:
             line, self._buf = self._buf.split(b"\n", 1)
-            # 固件里的中文 printf 是 GB2312，这里按 ascii 兜底即可（协议帧全是 ascii）
-            text = line.decode("ascii", errors="replace").strip()
+            # 固件里的中文 printf 是 GB2312 编码。协议帧本身全是 ascii，
+            # 用 gb18030 解码对 ascii 部分完全等价，同时能正确显示中文日志。
+            text = line.decode("gb18030", errors="replace").strip()
             if text:
                 self._lines.append(text)
 

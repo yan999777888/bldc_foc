@@ -88,7 +88,7 @@ class SerialWorker(threading.Thread):
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
-                text = line.decode("ascii", errors="replace").strip()
+                text = line.decode("gb18030", errors="replace").strip()
                 if text:
                     self.out_q.put(("line", text))
         try:
@@ -109,6 +109,11 @@ class SerialWorker(threading.Thread):
                 return False
 
     def stop(self):
+        # 关窗口/断开连接前先停机：否则电机会在没人看着的情况下继续转。
+        try:
+            self.send("S")
+        except Exception:                             # noqa: BLE001
+            pass
         self._stop.set()
 
 
@@ -283,6 +288,8 @@ class MotorGUI(tk.Tk):
         self.txt_log.pack(fill="x")
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        # Esc = 急停：手上正在捏轴/接线时不用去点按钮
+        self.bind("<Escape>", lambda _e: self.send("S"))
 
     # ------------------------------------------------------------ helpers
     def _int(self, entry, default=0):

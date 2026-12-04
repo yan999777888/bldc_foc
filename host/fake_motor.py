@@ -164,6 +164,15 @@ class FakeSerial:
         pat = [(cur, -cur, 0.0), (cur, 0.0, -cur), (0.0, cur, -cur),
                (-cur, cur, 0.0), (0.0, -cur, cur), (-cur, 0.0, cur)]
         ia, ib, ic = pat[self.hall_i % 6]
+
+        # 固件现在发的是 8 点滑动平均后的相电流，噪声 sigma 已被压到 1/sqrt(8)。
+        # 实测本板 5V/V 档原始 sigma≈5.0A -> 滤波后≈1.77A。
+        # 模拟器必须带这个噪声：判据是"按噪声定阈值"，理想值下永远测不出问题，
+        # 一上真板就被噪声打脸。
+        sig = 5.0 / (8.0 ** 0.5)
+        ia += self._rng.gauss(0.0, sig)
+        ib += self._rng.gauss(0.0, sig)
+        ic += self._rng.gauss(0.0, sig)
         # rpm 发的是大小不带符号，和固件的 Hall_GetSpeedRpm() 一致；
         # 方向只能从位置计数的增减看出来。
         self._buf += (f"$T,{int(self.t * 1000)},{self.mode},{self.pos},"

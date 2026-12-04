@@ -77,10 +77,26 @@ void  ADC_GetSample(drv_sample_t *out);
  * 必须在 TIM1_CC4 中断里、且在本周期数据读完之后调用。 */
 void  ADC_StartFastScan(void);
 
-/* 三相电流瞬时值（未滤波），供 20kHz 电流环使用。
+/* 相电流滑动平均（ADC_IPH_AVG_N 点，20kHz 下 8 点 = 0.4ms）。
+ * 供电流环 / 遥测 / 软件保护使用。
+ *
+ * 为什么要平均：实测本板在 5V/V 档噪声 sigma 约 5A（79.5mA/LSB）。
+ * 而保护用的是 50ms 峰值保持，等于取 3000 个样本的最大值，
+ * 纯噪声的期望峰值就有 20A，正好撞上 20A 的保护阈值 -> 必然误停机。
+ * 8 点平均把 sigma 压到 1.77A，3000 样本期望峰值降到 7.1A，余量 2.8 倍。
+ *
  * 返回 1 表示数据可用；返回 0 表示零点未标定，或三相之和明显不自洽
  * （说明读到了被本轮转换半覆盖的缓冲）。 */
 uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic);
+
+/* 与上一次 ADC_GetPhaseCurrents() 同一份快照的瞬时值（未滤波）。
+ * 不重新读 DMA 缓冲，所以和滤波值严格对应同一拍。
+ * 只给中断级硬过流用：短路电流上升极快，0.4ms 的平均延迟不能接受。 */
+void  ADC_GetPhaseRaw(float *ia, float *ib, float *ic);
+
+/* 滑动平均点数。8 点 = 20kHz 下 0.4ms。
+ * 再大虽然噪声更低，但会拖慢保护与电流环响应；8 是折中。 */
+#define ADC_IPH_AVG_N   8u
 
 /* 只读原始码，供标定/诊断 */
 void  ADC_GetRawCodes(uint16_t *cur, uint16_t *slow);

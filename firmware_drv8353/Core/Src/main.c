@@ -47,6 +47,16 @@
 #define VBUS_MAX_V              30.0f   /* 过压保护（板子能到 60V，按电池组设） */
 #define IBUS_MAX_A              22.0f   /* 板子标称 26A，留余量 */
 #define IPHASE_MAX_A            20.0f   /* 单相电流上限，防堵转烧绕组 */
+
+/* 保护阈值必须随实测噪声自适应，否则纯噪声就能误停机。
+ * 依据：高斯噪声取 N 个样本的最大值，期望约 sigma*sqrt(2*ln N)。
+ *   硬保护（20kHz 单拍瞬时）：N 小，取 8*sigma 留足余量
+ *   软保护（50ms 峰值保持）：N=3000，取 6*sigma_filt
+ * 实测本板 5V/V 档 sigma=5.0A -> 硬阈值抬到 40A，软阈值 10.6A<20A 不变。 */
+#define OC_HARD_NOISE_K         8.0f    /* 硬阈值 = max(标称, 8*sigma_raw) */
+#define OC_SOFT_NOISE_K         6.0f    /* 软阈值 = max(标称, 6*sigma_filt) */
+#define OC_HARD_LIMIT_A         80.0f   /* 硬阈值上限：超过说明噪声大到没法用 */
+#define OC_SOFT_LIMIT_A         45.0f   /* 软阈值上限 */
 #define TEMP_MAX_C              85.0f
 
 #define DUTY_TARGET_OL          0.08f   /* 开环演示占空比，见下方说明 */
@@ -99,8 +109,9 @@
 #define TRQ_HARD_MUL            1.5f    /* 瞬时电流超过 1.5 倍上限直接关占空比 */
 
 /* 中断里的硬件级过流保护：三相瞬时值任一超过它，立刻关管。
- * 1kHz 的软件保护用的是 50ms 低通值，等它反应过来绕组已经烧了。 */
-#define IPHASE_HARD_A           30.0f
+ * 必须用瞬时值：短路电流上升极快，0.4ms 的滑动平均延迟会多放行十几个安。
+ * 代价是噪声会直接进来，所以阈值在 motor_start 里按 8*sigma 自适应抬高。 */
+#define IPHASE_HARD_A           40.0f
 
 /* ==========================================================================
  *                              内部变量
@@ -141,7 +152,12 @@ static float     s_trq_kp       = TRQ_KP;
 static float     s_trq_ki       = TRQ_KI;
 static volatile uint8_t s_oc_fast = 0;  /* 中断里发现瞬时过流，等主循环处理 */
 static volatile float   s_ipk     = 0.0f;  /* 相电流峰值保持（约 50ms 衰减） */
-static volatile float   s_i_pub[3];     /* 中断发布的瞬时三相电流，主循环读这个 */
+static volatile float   s_i_pub[3];     /* 中断发布的滤波后三相电流，主循环读这个 */
+
+/* 实际生效的过流阈值。motor_start 按实测噪声算出来后写进来，
+ * 保护逻辑只读这两个值，不再直接用 IPHASE_HARD_A / IPHASE_MAX_A。 */
+static volatile float s_oc_hard_a = IPHASE_HARD_A;   /* 中断级，瞬时值 */
+static volatile float s_oc_soft_a = IPHASE_MAX_A;    /* 1kHz 级，滤波峰值保持 */
 static uint16_t  s_flags        = 0;    /* 故障位 */
 static uint16_t  s_tele_hz      = 10;   /* 遥测频率 */
 static uint32_t  s_tele_next    = 0;
@@ -467,10 +483,13 @@ static void ctrl_current(const float i[3], uint8_t ok)
  * ========================================================================== */
 void MOTOR_FastTick(void)
 {
-    float i[3];
+    float i[3], r[3];
     uint8_t ok;
 
+    /* i[] = 8 点滑动平均（sigma 1.77A），给电流环/遥测/软件保护；
+     * r[] = 同一拍的瞬时值，只给中断级硬过流。 */
     ok = ADC_GetPhaseCurrents(&i[0], &i[1], &i[2]);
+    ADC_GetPhaseRaw(&r[0], &r[1], &r[2]);
 
     /* 发布快照 + 峰值保持，供主循环显示与保护使用。
      * 为什么不让主循环自己去读 ADC 缓冲：主循环随时可能读到"正在被转换覆盖"
@@ -480,11 +499,18 @@ void MOTOR_FastTick(void)
         if (fabsf(i[1]) > m) m = fabsf(i[1]);
         if (fabsf(i[2]) > m) m = fabsf(i[2]);
 
+        /* 瞬时值的最大相，只给硬过流判 */
+        float mr = fabsf(r[0]);
+        if (fabsf(r[1]) > mr) mr = fabsf(r[1]);
+        if (fabsf(r[2]) > mr) mr = fabsf(r[2]);
+
         s_i_pub[0] = i[0];
         s_i_pub[1] = i[1];
         s_i_pub[2] = i[2];
 
-        /* 峰值保持，0.999 每拍衰减 -> 约 50ms 落回 */
+        /* 峰值保持，0.999 每拍衰减 -> 约 50ms 落回。
+         * 这里存的是滤波值：瞬时值的话 3000 个样本的噪声期望峰值就是 20A，
+         * 正好等于 IPHASE_MAX_A，纯噪声就能误停机。 */
         if (m > s_ipk) {
             s_ipk = m;
         } else {
@@ -495,11 +521,11 @@ void MOTOR_FastTick(void)
          *
          * 以前这里只调 DRV_Coast()（清 CCER），但 s_gate_on 还是 1，
          * 紧接着下面的 Hall_Sample() 只要抓到边沿，Hall_OnEdge -> DRV_ApplyHall
-         * 就会把栅极重新打开 —— 保护等于没做，实际退化成"短路制动"。
+         * 就会把栅极重新打开 -- 保护等于没做，实际退化成"短路制动"。
          * 改成 DRV_Disable()：关管 + 拉低 EN + s_gate_on=0，
          * apply_step 看到 s_gate_on==0 就不会再开管，彻底锁死，
          * 只有下一次 motor_start() 的 DRV_Enable() 能解除。 */
-        if (g_mode != MODE_STOP && m > IPHASE_HARD_A) {
+        if (g_mode != MODE_STOP && mr > s_oc_hard_a) {
             DRV_Disable();
             s_oc_fast = 1;
         }
@@ -540,7 +566,7 @@ static void task_1ms(void)
         if (s_smp.temp_c > TEMP_MAX_C){ motor_stop("功率板过温"); return; }
         /* 相电流用中断发布的峰值保持值判：六步换相下每相电流是交变的，
          * 50ms 低通的平均值接近 0，拿它做保护等于没有保护。 */
-        if (s_ipk > IPHASE_MAX_A) {
+        if (s_ipk > s_oc_soft_a) {
             s_ipk = 0.0f;
             motor_stop("相电流过大(疑似堵转)");
             return;
@@ -713,7 +739,7 @@ static void motor_start(mode_e m)
      * 所以必须在"已使能 + 占空比 0 + 电机静止"这个真实的零电流状态下重标一次。 */
     ADC_CalibrateOffset(ADC_CAL_DEFAULT_N);
 
-    /* 零点可信度检查 —— 上一版完全没有这一步。
+    /* 零点可信度检查 -- 上一版完全没有这一步。
      * 垃圾零点会一路带进电流环和保护，表现为"母线只有 0.2A 却报相电流过大"。
      * 现在标定不可信、或者零点明显不在中点，直接拒绝启动。 */
     {
@@ -741,6 +767,42 @@ static void motor_start(mode_e m)
             printf("[启动失败] 标定不可信：三相原始码互相差太多，或有效样本不足\r\n");
             printf("           发 E 做\"只使能\"诊断，看三相原始码是否稳定在 2000 附近\r\n");
             return;
+        }
+
+        /* ---- 按实测噪声定过流阈值 ----
+         * 这一步不能省。实测本板 5V/V 档 sigma=5A，而保护用的是 50ms 峰值保持，
+         * 3000 个样本的噪声期望峰值就是 20A，正好撞上 IPHASE_MAX_A=20A，
+         * 结果是"一使能就报相电流过大"而母线电流只有 0.2A。
+         * 阈值跟着噪声走，才不会把纯噪声当成堵转。 */
+        {
+            float sg_a = ADC_CountsToAmp(sg[0]);
+            float sa = ADC_CountsToAmp(sg[1]);
+            float sc = ADC_CountsToAmp(sg[2]);
+            if (sa > sg_a) sg_a = sa;
+            if (sc > sg_a) sg_a = sc;
+
+            float sg_filt = sg_a / sqrtf((float)ADC_IPH_AVG_N);
+
+            float hard = IPHASE_HARD_A;
+            float soft = IPHASE_MAX_A;
+            if (OC_HARD_NOISE_K * sg_a   > hard) hard = OC_HARD_NOISE_K * sg_a;
+            if (OC_SOFT_NOISE_K * sg_filt > soft) soft = OC_SOFT_NOISE_K * sg_filt;
+
+            printf("[保护] 噪声 σ=%.2fA -> %u 点平均后 %.2fA；过流阈值 硬%.1fA / 软%.1fA\r\n",
+                   sg_a, (unsigned)ADC_IPH_AVG_N, sg_filt, hard, soft);
+
+            if (hard > OC_HARD_LIMIT_A || soft > OC_SOFT_LIMIT_A) {
+                DRV_Disable();
+                printf("[启动失败] 噪声太大（σ=%.2fA），过流阈值要抬到 硬%.1fA / 软%.1fA 才不误动作，\r\n",
+                       sg_a, hard, soft);
+                printf("           已超过上限 %.0fA / %.0fA -- 这种状态下电流保护等于没有。\r\n",
+                       OC_HARD_LIMIT_A, OC_SOFT_LIMIT_A);
+                printf("           解决：拆 R47 换 20V/V 档（同样噪声折合电流降到 1/4，量程 ±41A 够用）\r\n");
+                return;
+            }
+
+            s_oc_hard_a = hard;
+            s_oc_soft_a = soft;
         }
         for (uint8_t i = 0; i < 3u; i++) {
             if (off_v[i] < ADC_MID_LO_V || off_v[i] > ADC_MID_HI_V) {
@@ -1058,7 +1120,7 @@ static void task_cmd(void)
         /* 只使能、不开栅极、不进任何模式。
          *
          * 为什么需要它：之前所有的 D 诊断都是在停机态发的，EN=0 时 DRV8353 在睡眠，
-         * 电流放大器输出被拉低到 0V，原始码本来就接近 0 —— 那种数据不能用来判断零点。
+         * 电流放大器输出被拉低到 0V，原始码本来就接近 0 -- 那种数据不能用来判断零点。
          * 而一进正常模式就可能被保护误停机，于是"使能后模拟量到底长什么样"
          * 这块数据一直拿不到。这里把 EN 拉高、栅极保持全关（电机不会有任何电流），
          * 连打 20 组原始码，1 秒内就能定性。 */

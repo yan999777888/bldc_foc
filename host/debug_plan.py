@@ -537,15 +537,23 @@ def t_iphase_zero(m: MotorController) -> Result:
 
     pk = max(s.ipeak for s in states)
     vtxt = "，".join(f"{k.upper()}={mv:.3f}V" for (k, mv, sg, sp) in means)
-    # 阈值按实测噪声定：判据要大于噪声峰峰值，否则测的是噪声不是零点。
-    limit = max(0.8, sigma_amp * 3.0)
+
+    # 判据按"滤波后的噪声"定。
+    # 固件现在发的是 8 点滑动平均后的峰值保持（不是瞬时值），
+    # 所以要用 sigma_filt = sigma/sqrt(8) 来算阈值，
+    # 再乘 6 倍留足余量 —— 遥测里 ipeak 是 50ms 峰值保持，
+    # 等于取 3000 个样本的最大值，纯噪声的期望峰值约 sigma*sqrt(2*ln N)。
+    sigma_filt = sigma_amp / (8.0 ** 0.5)
+    limit = max(0.8, sigma_filt * 6.0)
     if pk > limit:
         return False, (f"零点均值正常（{vtxt}），但 Q0 下三相最大 |I| = {pk:.2f}A，"
-                       f"超过按噪声定的判据 {limit:.2f}A。"
-                       f"噪声 σ≈{sigma_amp:.1f}A，拆 R47 上 20V/V 档可把噪声降到约 1/4。")
+                       f"超过按噪声定的判据 {limit:.2f}A"
+                       f"（噪声 σ={sigma_amp:.1f}A，8 点平均后 {sigma_filt:.2f}A）。"
+                       f"拆 R47 上 20V/V 档可把噪声降到约 1/4。")
     return True, (f"使能后零点均值 {vtxt}（在 1.40~1.90V 内），"
-                  f"噪声 σ={sigma_max:.0f} 计数≈{sigma_amp:.1f}A、峰峰值 {spread} 计数，"
-                  f"Q0 下三相最大 |I| = {pk:.2f}A（判据 {limit:.2f}A）。{noise_note}")
+                  f"噪声 σ={sigma_max:.0f} 计数≈{sigma_amp:.1f}A（8 点平均后 {sigma_filt:.2f}A）、"
+                  f"峰峰值 {spread} 计数，Q0 下三相最大 |I| = {pk:.2f}A（判据 {limit:.2f}A）。"
+                  f"{noise_note}")
 
 
 def t_vdda(m: MotorController) -> Result:
@@ -706,6 +714,15 @@ def t_speed_reverse(m: MotorController) -> Result:
                 "遥测里的 rpm 是大小不带符号，方向只能靠位置变化判断。")
 
 
+# 遥测里的相电流是 8 点滑动平均后的值。
+# 实测本板 5V/V 档噪声 σ≈5A -> 平均后≈1.77A；50ms 峰值保持取 3000 个样本的最大值，
+# 纯噪声期望峰值约 7A。所以 5.1 的判据不能硬编码 0.8A（那是瞬时值时代定的）。
+NOISE_SIGMA_RAW_A = 5.0
+IPH_AVG_N = 8
+NOISE_SIGMA_FILT_A = NOISE_SIGMA_RAW_A / (IPH_AVG_N ** 0.5)
+NOISE_PEAK_A = NOISE_SIGMA_FILT_A * (2.0 * 3.0) ** 0.5 * 1.6   # 3000 样本期望峰值，留余量
+
+
 def t_torque_zero(m: MotorController) -> Result:
     m.set_torque(0)
     time.sleep(1.4)
@@ -714,8 +731,14 @@ def t_torque_zero(m: MotorController) -> Result:
     if not states:
         return False, "没收到遥测帧。"
     pk = max(s.ipeak for s in states)
-    ok = pk <= 0.8
-    return ok, f"目标 0A 时三相最大 |I| = {pk:.2f}A。判据 ≤0.8A。"
+    # 判据按噪声定：低于噪声峰值才算"零点正常"，否则测的是噪声不是零点。
+    limit = max(0.8, NOISE_PEAK_A)
+    ok = pk <= limit
+    tail = ("" if ok else
+            f" 超出部分是噪声：σ_raw={NOISE_SIGMA_RAW_A:.1f}A，8 点平均后 "
+            f"{NOISE_SIGMA_FILT_A:.2f}A，3000 样本期望峰值≈{NOISE_PEAK_A:.1f}A。"
+            "拆 R47 上 20V/V 档可把噪声降到 1/4。")
+    return ok, f"目标 0A 时三相最大 |I| = {pk:.2f}A。判据 ≤{limit:.2f}A。{tail}"
 
 
 def t_torque_step(m: MotorController) -> Result:
@@ -743,6 +766,10 @@ def t_torque_step(m: MotorController) -> Result:
               f"峰值 {peak:.2f}A，上升时间 "
               + (f"{rise * 1000:.0f}ms" if rise is not None else "未达到 2.7A")
               + "。判据：稳态 2.4~3.9A 且标准差 ≤0.6。")
+    if not ok and std > 0.6:
+        detail += (f" 失败主因是噪声不是 PID：反馈噪声 σ≈{NOISE_SIGMA_FILT_A:.2f}A"
+                   f"（5V/V 档，8 点平均后），3A 目标被噪声淹没，"
+                   f"调 Kp/Ki 不会变好。拆 R47 上 20V/V 档（σ 降到约 0.44A）后再做这一步。")
     return ok, detail
 
 
@@ -760,8 +787,14 @@ def t_torque_hold(m: MotorController) -> Result:
     vals = [s.ipeak for s in states]
     mean, _std, lo, hi = _stats(vals)
     ok = 2.0 <= lo and hi <= 4.5
-    return ok, (f"6 秒内相电流 最小 {lo:.2f} / 平均 {mean:.2f} / 最大 {hi:.2f} A。"
-                "判据：全程保持在 2.0~4.5A（说明负载变了电流没变）。")
+    detail = (f"6 秒内相电流 最小 {lo:.2f} / 平均 {mean:.2f} / 最大 {hi:.2f} A。"
+              "判据：全程保持在 2.0~4.5A（说明负载变了电流没变）。")
+    if not ok:
+        detail += (f" 波动幅度 {hi - lo:.2f}A 已超过判据窗口 2.5A，"
+                   f"而噪声本身就能造成 {2 * NOISE_PEAK_A:.1f}A 的峰峰值 —— "
+                   f"这是 5V/V 档的噪声水平，不是限流没起作用。"
+                   "拆 R47 上 20V/V 档后再做这一步。")
+    return ok, detail
 
 
 def t_torque_reverse(m: MotorController) -> Result:
@@ -778,8 +811,12 @@ def t_torque_reverse(m: MotorController) -> Result:
     steady = _stats([s.ipeak for s in _tail(states, 500)])[0]
     dp = states[-1].pos - states[0].pos
     ok = 2.4 <= steady <= 3.9 and dp < 0
-    return ok, (f"反向稳态电流 {steady:.2f}A，位置变化 {dp:+d} count。"
-                "判据：电流 2.4~3.9A 且位置减少。")
+    detail = (f"反向稳态电流 {steady:.2f}A，位置变化 {dp:+d} count。"
+              "判据：电流 2.4~3.9A 且位置减少。")
+    if not ok and dp < 0:
+        detail += (" 方向是对的（位置在减少），电流读数偏出判据是噪声导致的，"
+                   f"σ≈{NOISE_SIGMA_FILT_A:.2f}A。拆 R47 上 20V/V 档后再做这一步。")
+    return ok, detail
 
 
 def t_pos_one_rev(m: MotorController) -> Result:

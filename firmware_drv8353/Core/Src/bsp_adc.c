@@ -64,6 +64,16 @@ static uint8_t s_lpf_init = 0;
 /* 最近一次自洽的三相电流，读缓冲失败时沿用它 */
 static float s_cur_last[3];
 
+/* 滑动平均环形缓冲。
+ * 噪声 sigma=5A 时单拍瞬时值不可用于保护（50ms 峰值保持的期望峰值就是 20A，
+ * 正好等于保护阈值）。8 点平均后 sigma 降到 1.77A。 */
+static float   s_iph_buf[3][ADC_IPH_AVG_N];
+static float   s_iph_sum[3];
+static uint8_t s_iph_idx  = 0u;
+static uint8_t s_iph_fill = 0u;
+/* 同一次快照的瞬时值，供中断级硬过流（不能吃 0.4ms 的平均延迟） */
+static float   s_iph_raw[3];
+
 /* 标定结果的统计量。
  *   spread = 标定期间每相原始码的峰峰值（计数）
  *   sigma  = 标准差（计数），衡量噪声大小
@@ -300,7 +310,7 @@ void ADC_CalibrateOffset(uint16_t n)
         snap_cur3(&ra, &rb, &rc);
 
         /* 只丢"贴近轨"的样本：接近 0V = 放大器没工作；接近 VDDA = 断线或拉轨。
-         * 噪声再大也不该被判废 —— 第一版按三相差值筛，实测把 17/20 拍判废，
+         * 噪声再大也不该被判废 -- 第一版按三相差值筛，实测把 17/20 拍判废，
          * 结果是零点正常的板子被拒绝启动。 */
         if (ra < ADC_CAL_RAIL_LO || ra > ADC_CAL_RAIL_HI ||
             rb < ADC_CAL_RAIL_LO || rb > ADC_CAL_RAIL_HI ||
@@ -323,10 +333,16 @@ void ADC_CalibrateOffset(uint16_t n)
     s_off_bus  = raw_to_v(s_slow_raw[ADC_SLOW_CBUS]);
     s_lpf_init = 0;
     s_cur_last[0] = s_cur_last[1] = s_cur_last[2] = 0.0f;
+    /* 零点变了，平均缓冲里存的是旧零点算出来的电流，必须清掉，
+     * 否则新零点要等 8 拍（0.4ms）才完全生效。 */
+    s_iph_sum[0] = s_iph_sum[1] = s_iph_sum[2] = 0.0f;
+    s_iph_idx  = 0u;
+    s_iph_fill = 0u;
+    s_iph_raw[0] = s_iph_raw[1] = s_iph_raw[2] = 0.0f;
 
     if (ok_n < (uint16_t)(n / ADC_CAL_MIN_VALID) || ok_n == 0u) {
         /* 有效样本不够：保持"未标定"状态。
-         * 最常见的原因是 EN=0 睡眠态放大器输出贴 0V 轨 —— 那种情况下
+         * 最常见的原因是 EN=0 睡眠态放大器输出贴 0V 轨 -- 那种情况下
          * 本来也不该标定，上层会看到 s_cal_rail 很高。 */
         s_cal_spread[0] = s_cal_spread[1] = s_cal_spread[2] = 0xFFFFu;
         s_cal_sigma[0]  = s_cal_sigma[1]  = s_cal_sigma[2]  = 0xFFFFu;
@@ -390,6 +406,7 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
     snap_cur3(&ra, &rb, &rc);
 
     if (!s_offset_ok) {
+        s_iph_raw[0] = s_iph_raw[1] = s_iph_raw[2] = 0.0f;
         *ia = *ib = *ic = 0.0f;
         return 0;
     }
@@ -398,9 +415,14 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
     float b = (raw_to_v(rb) - s_off[1]) * AMP_PER_V_PHASE;
     float c = (raw_to_v(rc) - s_off[2]) * AMP_PER_V_PHASE;
 
-    /* 三相无中线，和必须≈0。差太多说明读到了半更新的缓冲，沿用上一组 */
+    /* 三相无中线，和必须≈0。差太多说明读到了半更新的缓冲，沿用上一组。
+     * 注意阈值 ADC_SUM_SANITY_A 必须远大于噪声：实测三相之和峰峰值 17.6A，
+     * 阈值给 60A 才不会把正常噪声判成"半更新"。 */
     float sum = a + b + c;
     if (sum > ADC_SUM_SANITY_A || sum < -ADC_SUM_SANITY_A) {
+        s_iph_raw[0] = s_cur_last[0];
+        s_iph_raw[1] = s_cur_last[1];
+        s_iph_raw[2] = s_cur_last[2];
         *ia = s_cur_last[0];
         *ib = s_cur_last[1];
         *ic = s_cur_last[2];
@@ -410,8 +432,42 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
     s_cur_last[0] = a;
     s_cur_last[1] = b;
     s_cur_last[2] = c;
-    *ia = a; *ib = b; *ic = c;
+    s_iph_raw[0]  = a;
+    s_iph_raw[1]  = b;
+    s_iph_raw[2]  = c;
+
+    /* ---- 滑动平均 ----
+     * 环形缓冲：先加新值，再减掉最老的那个。fill 阶段只加不减，
+     * 除数用实际样本数，避免开机头几拍被"除以 8"拉低。 */
+    float cur[3];
+    cur[0] = a; cur[1] = b; cur[2] = c;
+
+    if (s_iph_fill < ADC_IPH_AVG_N) {
+        for (uint8_t k = 0; k < 3u; k++) {
+            s_iph_buf[k][s_iph_fill] = cur[k];
+            s_iph_sum[k] += cur[k];
+        }
+        s_iph_fill++;
+    } else {
+        for (uint8_t k = 0; k < 3u; k++) {
+            s_iph_sum[k] += cur[k] - s_iph_buf[k][s_iph_idx];
+            s_iph_buf[k][s_iph_idx] = cur[k];
+        }
+        s_iph_idx = (uint8_t)((s_iph_idx + 1u) % ADC_IPH_AVG_N);
+    }
+
+    float inv = 1.0f / (float)s_iph_fill;
+    *ia = s_iph_sum[0] * inv;
+    *ib = s_iph_sum[1] * inv;
+    *ic = s_iph_sum[2] * inv;
     return 1;
+}
+
+void ADC_GetPhaseRaw(float *ia, float *ib, float *ic)
+{
+    *ia = s_iph_raw[0];
+    *ib = s_iph_raw[1];
+    *ic = s_iph_raw[2];
 }
 
 void ADC_GetRawCodes(uint16_t *cur, uint16_t *slow)

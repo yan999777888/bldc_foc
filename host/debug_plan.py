@@ -778,11 +778,23 @@ def t_bus_consistency(m: MotorController) -> Result:
 def t_speed_steady(m: MotorController) -> Result:
     m.set_speed(300)
     time.sleep(4.0)
-    states, _ = m.collect(3.0)
+    states, others = m.collect(3.0)
     m.stop()
     if len(states) < 15:
         return False, "采样帧数不足。"
-    mean, std, lo, hi = _stats([s.rpm for s in states])
+    # 4.1 上一版既不看停机事件、也不筛运行帧：电机一被保护停掉，
+    # 采到的就全是 mode=0 / rpm=0 的帧，统计出来是"平均 0.0、标准差 0.0、
+    # 范围 0~0"，看起来像"测速坏了"，实际是采集窗口落在停机之后。
+    if _has_stop_event(others):
+        return False, ("采集期间固件报了保护停机（$E,9），采到的帧已不是稳态转速。"
+                       "先看串口里的 [停机] 现场日志，这不是速度环精度问题。")
+    running = [s for s in states if s.mode != 0]
+    if len(running) < 15:
+        modes = sorted({s.mode for s in states})
+        return False, (f"采到 {len(states)} 帧里只有 {len(running)} 帧在运行"
+                       f"（mode={modes}）。电机没转起来或已停机，"
+                       "这不是速度环精度问题 -- 先看 3.1 / 4.4。")
+    mean, std, lo, hi = _stats([s.rpm for s in running])
     ok = abs(mean - 300.0) <= 30.0 and std <= 25.0
     return ok, (f"目标 300rpm：平均 {mean:.1f}，标准差 {std:.1f}，范围 {lo:.0f}~{hi:.0f}。"
                 "判据 |误差|≤30 且 标准差≤25。")
@@ -791,15 +803,22 @@ def t_speed_steady(m: MotorController) -> Result:
 def t_speed_track(m: MotorController) -> Result:
     m.set_speed(150)
     time.sleep(3.5)
-    s1, _ = m.collect(2.0)
+    s1, o1 = m.collect(2.0)
     m.set_speed(450)
     time.sleep(4.0)
-    s2, _ = m.collect(2.0)
+    s2, o2 = m.collect(2.0)
     m.stop()
     if len(s1) < 10 or len(s2) < 10:
         return False, "采样帧数不足。"
-    a = _stats([s.rpm for s in s1])[0]
-    b = _stats([s.rpm for s in s2])[0]
+    if _has_stop_event(o1) or _has_stop_event(o2):
+        return False, "调速过程中固件报了保护停机（$E,9），先看 [停机] 现场日志。"
+    r1 = [s for s in s1 if s.mode != 0]
+    r2 = [s for s in s2 if s.mode != 0]
+    if len(r1) < 10 or len(r2) < 10:
+        return False, (f"运行帧不足：150 段 {len(r1)}/{len(s1)}，450 段 {len(r2)}/{len(s2)}。"
+                       "电机没转起来或已停机，先看 3.1。")
+    a = _stats([s.rpm for s in r1])[0]
+    b = _stats([s.rpm for s in r2])[0]
     ok = abs(a - 150.0) <= 20.0 and abs(b - 450.0) <= 50.0
     return ok, f"150rpm 段实测 {a:.0f}（判据 ±20），450rpm 段实测 {b:.0f}（判据 ±50）。"
 

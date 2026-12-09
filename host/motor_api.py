@@ -94,6 +94,11 @@ class MotorState:
     duty: float      # 0~1
     flags: int
     hall: int        # 霍尔原始 3bit，(HA<<2)|(HB<<1)|HC；-1 表示固件没送
+    # 力估计专用：256 点（12.8ms）块平均，跨霍尔状态、不随换相清零。
+    # 旧固件（$T 只有 13 字段）不会有这三项，保持 0.0。
+    ifa: float = 0.0
+    ifb: float = 0.0
+    ifc: float = 0.0
 
     @property
     def mode_name(self) -> str:
@@ -154,23 +159,31 @@ class FirmwareInfo:
 # ---------------------------------------------------------------- 解析
 
 def parse_state(text: str) -> Optional[MotorState]:
-    """解析一行 $T 帧。兼容 12 字段（旧固件，无 hall）和 13 字段。"""
+    """解析一行 $T 帧。
+
+    字段数：12（最老，无 hall）/ 13（有 hall）/ 16（再加 3 个力估计电流）。
+    多出来的字段一律忽略，所以新旧固件都认。
+    """
     if not text.startswith("$T,"):
         return None
     p = text[3:].split(",")
-    if len(p) not in (12, 13):
+    if len(p) not in (12, 13, 16):
         return None
     try:
         vals = [int(x) for x in p]
     except ValueError:
         return None
-    hall = vals[12] if len(vals) == 13 else -1
+    hall = vals[12] if len(vals) >= 13 else -1
+    ifa = vals[13] / 1000.0 if len(vals) >= 16 else 0.0
+    ifb = vals[14] / 1000.0 if len(vals) >= 16 else 0.0
+    ifc = vals[15] / 1000.0 if len(vals) >= 16 else 0.0
     ms, mode, pos, rpm10, ia, ib, ic, ibus, vbus, temp10, duty, flags = vals[:12]
     return MotorState(
         ms=ms, mode=mode, pos=pos, rpm=rpm10 / 10.0,
         ia=ia / 1000.0, ib=ib / 1000.0, ic=ic / 1000.0,
         ibus=ibus / 1000.0, vbus=vbus / 100.0, temp=temp10 / 10.0,
         duty=duty / 1000.0, flags=flags, hall=hall,
+        ifa=ifa, ifb=ifb, ifc=ifc,
     )
 
 

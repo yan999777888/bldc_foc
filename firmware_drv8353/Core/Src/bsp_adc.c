@@ -77,6 +77,14 @@ static uint8_t s_iph_fill = 0u;
  * 和上面那份 0.4ms 的快通道互不影响：电流环和保护照样用快的。 */
 static float   s_iph_sbuf[3][ADC_IPH_AVG_SLOW_N];
 static float   s_iph_ssum[3];
+
+static void force_avg_push(const float cur[3]);   /* 定义在后，20kHz 路径要用 */
+
+/* 力估计块平均（256 点）。块满才更新 s_if_out，读者永远拿到"最近一个完整块"，
+ * 不会读到半新半旧的值，也不需要大缓冲。 */
+static float    s_if_acc[3];
+static float    s_if_out[3];
+static uint16_t s_if_n;
 static uint8_t s_iph_sidx  = 0u;
 static uint8_t s_iph_sfill = 0u;
 /* 同一次快照的瞬时值，供中断级硬过流（不能吃 0.4ms 的平均延迟） */
@@ -526,11 +534,54 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
         s_iph_sidx = (uint8_t)((s_iph_sidx + 1u) % ADC_IPH_AVG_SLOW_N);
     }
 
+    /* ---- 力估计通道：256 点块平均，不随换相清零 ---- */
+    force_avg_push(cur);
+
     return 1;
 }
 
 /* 上报用相电流：最近 ADC_IPH_AVG_SLOW_N 个 20kHz 样本的滑动平均。
  * 在主循环里读，环形缓冲由中断写；一次只读 3 个 float，不会读到撕裂值。 */
+/* 每个 20kHz 周期把一拍电流推进力估计累加器，满 N 点发布一次 */
+static void force_avg_push(const float cur[3])
+{
+    /* 必须取绝对值再累加。
+     *
+     * 相电流是交流：一个电周期内每相先正后负、还有两个 60 度是悬空的，
+     * 直接对带符号的值做长窗口平均会趋近 0（300rpm 一个电周期 50ms，
+     * 而这里窗口 12.8ms），读数会随窗口落在哪个扇区乱跳。
+     *
+     * 六步换相任何时刻只有两相导通、且大小相等方向相反，所以
+     *   |ia|+|ib|+|ic| = 2 x 导通电流
+     * 对 |i| 取平均后就等于"平均导通电流"，与力矩成正比，
+     * 这才是抓持力估计要用的量。上位机算 I = (ifa+ifb+ifc)/2。 */
+    s_if_acc[0] += fabsf(cur[0]);
+    s_if_acc[1] += fabsf(cur[1]);
+    s_if_acc[2] += fabsf(cur[2]);
+
+    if (++s_if_n < ADC_IPH_AVG_FORCE_N) {
+        return;
+    }
+    const float inv = 1.0f / (float)ADC_IPH_AVG_FORCE_N;
+    s_if_out[0] = s_if_acc[0] * inv;
+    s_if_out[1] = s_if_acc[1] * inv;
+    s_if_out[2] = s_if_acc[2] * inv;
+    s_if_acc[0] = s_if_acc[1] = s_if_acc[2] = 0.0f;
+    s_if_n = 0u;
+}
+
+void ADC_GetPhaseCurrentsForce(float *ia, float *ib, float *ic)
+{
+    *ia = s_if_out[0];
+    *ib = s_if_out[1];
+    *ic = s_if_out[2];
+}
+
+uint16_t ADC_GetForceFill(void)
+{
+    return s_if_n;
+}
+
 void ADC_GetPhaseCurrentsSlow(float *ia, float *ib, float *ic)
 {
     if (s_iph_sfill == 0u) {

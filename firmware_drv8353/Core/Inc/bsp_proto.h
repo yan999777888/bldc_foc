@@ -79,7 +79,8 @@ proto_cmd_t PROTO_Poll(void);
 void        PROTO_Telemetry(uint32_t ms, uint8_t mode, int32_t pos, int32_t rpm10,
                             int32_t ia, int32_t ib, int32_t ic, int32_t ibus,
                             int32_t vbus, int32_t temp10, uint16_t duty,
-                            uint16_t flags, uint8_t hall);
+                            uint16_t flags, uint8_t hall,
+                            int32_t ifa, int32_t ifb, int32_t ifc);
 
 /* 固件信息帧：$I,<版本>,<VDDA mV>,<极对数>,<编译日期>,<编译时间> */
 void        PROTO_Info(const char *ver, int32_t vdda_mv, uint8_t pole_pairs);

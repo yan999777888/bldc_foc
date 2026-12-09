@@ -119,6 +119,24 @@ void  ADC_GetPhaseRaw(float *ia, float *ib, float *ic);
  * 只给遥测/显示/上位机；电流环与保护请继续用 ADC_GetPhaseCurrents()。 */
 void  ADC_GetPhaseCurrentsSlow(float *ia, float *ib, float *ic);
 
+/* 力估计专用的相电流：256 点块平均 = 20kHz 下 12.8ms。
+ *
+ * 为什么不复用 32 点那一档：它被刻意限制在 1.6ms，是为了不跨霍尔状态
+ * （3.2 要按状态分组）；而力/力矩估计要的是"跨很多状态的平均"，正好相反。
+ *
+ * 噪声：单点 sigma 约 44 计数，256 点 -> 2.8 计数 = 55mA。
+ * 输出每 12.8ms 更新一次（约 78Hz），足够做抓持力。
+ *
+ * 注意：这一档**不随换相清零**，否则永远只有 1.6ms 的窗口，等于没用。
+ *
+ * 输出的是 **|i| 的平均**（不是带符号电流）。相电流是交流，带符号做长平均会
+ * 趋近 0；六步换相任何时刻两相导通、大小相等方向相反，所以
+ *   平均导通电流 = (ifa + ifb + ifc) / 2
+ * 这个量与力矩成正比，才是抓持力估计要用的。 */
+#define ADC_IPH_AVG_FORCE_N   256u
+void  ADC_GetPhaseCurrentsForce(float *ia, float *ib, float *ic);
+uint16_t ADC_GetForceFill(void);
+
 /* 最近一次扣掉的共模分量 (a+b+c)/3，单位 A。诊断用：正常在 0 附近，
  * 稳定偏离 0 说明三路 CSA 零点整体漂移。 */
 float ADC_GetCommonMode(void);

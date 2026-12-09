@@ -2240,6 +2240,11 @@ static void task_telemetry(void)
     float ia, ib, ic;
     read_currents_now(&ia, &ib, &ic);
 
+    /* 力估计用的 256 点（12.8ms）块平均，与上面 1.6ms 那份不是同一路。
+     * 换相不清零、跨多个霍尔状态，所以它给的是"平均电流"，适合算力矩/抓持力。 */
+    float ifa, ifb, ifc;
+    ADC_GetPhaseCurrentsForce(&ifa, &ifb, &ifc);
+
     PROTO_Telemetry(now,
                     (uint8_t)g_mode,
                     Hall_GetCount(),
@@ -2252,7 +2257,10 @@ static void task_telemetry(void)
                     (int32_t)(s_smp.temp_c * 10.0f),
                     (uint16_t)(s_duty * 1000.0f),
                     fl,
-                    Hall_ReadRaw());
+                    hr,                      /* 用同一个 hr，别再读一次：*/
+                    (int32_t)(ifa * 1000.0f),/* 两次读之间可能变，会出现  */
+                    (int32_t)(ifb * 1000.0f),/* flags=0 而 hall 非法的自   */
+                    (int32_t)(ifc * 1000.0f));/* 相矛盾帧（实测出现过）。  */
 }
 
 /* ==========================================================================

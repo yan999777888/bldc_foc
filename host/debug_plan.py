@@ -472,11 +472,12 @@ def _dump_frames(tag: str, states: List[MotorState]) -> Optional[str]:
         os.makedirs(logs, exist_ok=True)
         path = os.path.join(logs, f"{tag}_raw_{time.strftime('%Y%m%d_%H%M%S')}.csv")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write("ms,mode,pos,rpm,hall,ia,ib,ic,ipeak,duty,flags\n")
+            f.write("ms,mode,pos,rpm,hall,ia,ib,ic,ipeak,duty,flags,ifa,ifb,ifc\n")
             for s in states:
                 f.write(f"{s.ms},{s.mode},{s.pos},{s.rpm:.1f},{s.hall},"
                         f"{s.ia:.3f},{s.ib:.3f},{s.ic:.3f},{s.ipeak:.3f},"
-                        f"{s.duty:.3f},{s.flags}\n")
+                        f"{s.duty:.3f},{s.flags},"
+                        f"{s.ifa:.3f},{s.ifb:.3f},{s.ifc:.3f}\n")
         return path
     except Exception:                   # noqa: BLE001
         return None

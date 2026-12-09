@@ -66,16 +66,18 @@ void PROTO_Init(void)
 void PROTO_Telemetry(uint32_t ms, uint8_t mode, int32_t pos, int32_t rpm10,
                      int32_t ia, int32_t ib, int32_t ic, int32_t ibus,
                      int32_t vbus, int32_t temp10, uint16_t duty,
-                     uint16_t flags, uint8_t hall)
+                     uint16_t flags, uint8_t hall,
+                     int32_t ifa, int32_t ifb, int32_t ifc)
 {
-    char buf[144];
+    char buf[176];
     int n = snprintf(buf, sizeof(buf),
-                     "$T,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%u,%u\n",
+                     "$T,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%u,%u,%ld,%ld,%ld\n",
                      (unsigned long)ms, (unsigned)mode,
                      (long)pos, (long)rpm10,
                      (long)ia, (long)ib, (long)ic,
                      (long)ibus, (long)vbus, (long)temp10,
-                     (unsigned)duty, (unsigned)flags, (unsigned)hall);
+                     (unsigned)duty, (unsigned)flags, (unsigned)hall,
+                     (long)ifa, (long)ifb, (long)ifc);
     if (n > 0) {
         UART_SendString(buf);
     }

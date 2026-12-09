@@ -44,7 +44,8 @@ static volatile uint32_t    s_est_err_max_q;  /* 运行以来 |偏差| 的最大
  * 贴装位置和磁钢分布决定。本机 450rpm 实测六个间隔
  *   4500 / 6800 / 4950 / 5000 / 6600 / 5250 us
  * max/min = 1.51，也就是最宽的扇区 78 度、最窄 45 度。
- * 按等宽 60 度插值，扇区内角度的系统误差最大可达 +-20 度 —— 这是确定性
+ * 按等宽 60 度插值，扇区边界处的角度误差最大 11.1 度（本机实测，见
+ * host/hall_est_sim.py；理论上限 20 度）—— 这是确定性
  * 偏差，靠滤波去不掉，只能标定。
  *
  * 做法：按换相步（0~5）分别统计"在这一步停留了多久"，归一化成宽度表。
@@ -552,7 +553,8 @@ float Hall_GetElecAngleDeg(void)
  *  ① 扇区宽度标定  —— 解决"按等宽 60 度插值"的系统误差。
  *     本机实测六段间隔 4500/6800/4950/5000/6600/5250 us（450rpm），
  *     max/min = 1.51，对应最宽 78 度、最窄 45 度。等宽假设下扇区内
- *     角度误差最大 +-20 度，是确定性的，滤波去不掉。
+ *     角度误差最大 11.1 度（host/hall_est_sim.py 实测），是确定性的，
+ *     滤波去不掉。
  *
  *  ② 加速度补偿    —— 解决加减速时的滞后。
  *     用相邻两个电周期的长度变化估 dT/dt，把预测时长按 since 一阶修正。
@@ -642,9 +644,29 @@ void Hall_GetEst(hall_est_t *out)
     /* 本扇区实际宽度 = 60 x w[st]（未标定时 w=1，就是原来那个 0~60） */
     out->frac_deg = frac * 60.0f * w[st];
     out->pos_f    = (float)c + (float)d * frac;
-    out->elec_deg = start[st] + frac * 60.0f * w[st];
-    if (out->elec_deg >= 360.0f) out->elec_deg -= 360.0f;
-    if (out->elec_deg <  0.0f)   out->elec_deg += 360.0f;
+
+    /* ---- 绝对电角度：方向不同，起点不同 ----
+     *
+     * 换相步 st 的"状态区间"是固定的物理扇区，无论从哪边走进去，
+     * 停在这个状态里的时间都一样 —— 所以上面的标定与方向无关。
+     * 但"进入这个状态时的角度"不一样：
+     *
+     *   正转：从 st-1 进来，起点 = start[st]，随时间走 +frac*w
+     *   反转：从 st+1 退进来，起点 = start[st+1]，随时间走 -frac*w
+     *
+     * 不区分方向的话，反转时电角度会差一整个扇区（45~78 度），
+     * FOC 的 Park 变换直接失效。
+     */
+    if (d > 0) {
+        out->elec_deg = start[st] + frac * 60.0f * w[st];
+    } else {
+        uint8_t nx = (uint8_t)((st + 1) % 6);
+        out->elec_deg = start[nx] - frac * 60.0f * w[st];
+    }
+    /* 归一化到 [0, 360)。用 while 而不是 if：frac 在 1.0 附近时
+     * 反转分支可能一次减出两个周期（step=0 且 start[1] 很小）。 */
+    while (out->elec_deg >= 360.0f) out->elec_deg -= 360.0f;
+    while (out->elec_deg <    0.0f) out->elec_deg += 360.0f;
 }
 
 

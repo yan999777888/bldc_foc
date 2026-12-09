@@ -275,9 +275,13 @@ static volatile float   s_i_pub[3];     /* ÖĞ¶Ï·¢²¼µÄÂË²¨ºóÈıÏàµçÁ÷£¬Ö÷Ñ­»·¶ÁÕâ¸
  * 0.06A£¬Ö±½Ó¸ø³ö"Áù¸ö»»Ïà×´Ì¬¸÷×ÔµÄ |i| ¾ùÖµ"¡ª¡ª Õâ²ÅÊÇÁù²½ÎÆ²¨¸ÃÓĞµÄĞÎ×´£¬
  * Ò²ÊÇÒÔºóºÍ FOC ¶Ô±ÈµÄ»ù×¼¡£
  *
- * Park ĞèÒª×ª×Óµç½Ç¶È£¬ÕâÀïÓÃ¹À¼ÆÆ÷µÄ pos_f£¨1 count = 60 ¶Èµç½Ç¶È£©¡£
+ * Park ĞèÒª×ª×Óµç½Ç¶È£¬ÕâÀïÓÃ¹À¼ÆÆ÷µÄ elec_deg£¨ÉÈÇø±ê¶¨ºóµÄ¾ø¶Ôµç½Ç¶È£¬
+ * ¼û bsp_hall.c µÄ Hall_GetEst£©¡£¸ÄÔìÇ°ÓÃµÄÊÇ pos_f x 60 ¶È£¬ÄÇ¸ö¿Ú¾¶
+ * °ÑÃ¿¸ö count µ±³É 60 ¶È£¬¶øÊµ¼ÊÉÈÇø¿í¶È 45~78 ¶È£¬´ø +-20 ¶ÈÏµÍ³Îó²î¡£
+ *
  * µ«»ô¶û±ßÑØºÍ×ª×Ó d ÖáµÄ¼Ğ½Ç´ÓÀ´Ã»±ê¶¨¹ı£¬ËùÒÔ Id/Iq µÄ¾ø¶ÔÖµÃ»ÓĞÒâÒå£¬
- * Ö»ÓĞËüÃÇÔÚÒ»¸öµçÖÜÆÚÄÚµÄ²¨¶¯·ù¶ÈÓĞÒâÒå£¬²»ÄÜµ±³É×ª¾ØÂö¶¯¶Á¡£ */
+ * Ö»ÓĞËüÃÇÔÚÒ»¸öµçÖÜÆÚÄÚµÄ²¨¶¯·ù¶ÈÓĞÒâÒå£¬²»ÄÜµ±³É×ª¾ØÂö¶¯¶Á¡£
+ * £¨d Öá¶ÔÆëÒª¸øÒ»¶Î Id µçÁ÷¿´×ª×ÓÍ£ÔÚÄÄ£¬ÄÇÊÇµ¥¶ÀÒ»²½¡££© */
 static struct {
     int32_t  last_count;                 /* ÉÏ´Î²ÉÑùÊ±µÄ»ô¶û¼ÆÊı£¬ÓÃÀ´·¢ÏÖ±ßÑØ */
     uint16_t armed;                      /* 1 = ÒÑ¶ÔÆëµ½±ßÑØ²¢ÔÚÀÛ»ı */
@@ -1648,13 +1652,21 @@ static void task_foc_probe(void)
     float ibeta  = (ib - ic) * (1.0f / 1.7320508f);
     float imag   = sqrtf(ialpha * ialpha + ibeta * ibeta);
 
-    /* Park£º½Ç¶È = pos_f x 60 ¶Èµç½Ç¶È¡£
-     * pos_f ÊÇ¾ø¶Ô¼ÆÊı£¬²»ÕÛ»Ø 0~6 µÄ»°½Ç¶È»áÒ»Â·ÕÇµ½¼¸Íò¶È£¬
-     * cosf/sinf µÄ¸¡µã¾«¶È»áÏÈ¶ª¹â£¬ËùÒÔÏÈ¶Ô 6 È¡Óà¡£ */
+    /* Park£º½Ç¶ÈÖ±½ÓÓÃ est.elec_deg£¨ÉÈÇø±ê¶¨ºóµÄ¾ø¶Ôµç½Ç¶È£©¡£
+     *
+     * Ô­À´ÓÃ pos_f x 60 ¶È£¬ÓĞÁ½¸öÎÊÌâ£º
+     *  1) pos_f µÄÃ¿¸ö count ±»µ±³É 60 ¶È£¬¶øÊµ¼ÊÉÈÇø¿í¶ÈÊÇ 45~78 ¶È
+     *     £¨Êµ²â max/min = 1.51£©£¬´ø +-20 ¶ÈÏµÍ³Îó²î£»
+     *  2) pos_f µÄÆğµãÓë step Ã»ÓĞ¹Ì¶¨¹ØÏµ£¨È¡¾öÓÚÆô¶¯Ë²¼äµÄ»ô¶û×´Ì¬£©£¬
+     *     Ã¿´ÎÉÏµçÆ«ÒÆ¶¼²»Í¬£¬Id/Iq µÄ·ÖÀë»áËæÉÏµçÎ»ÖÃ±ä»¯¡£
+     * elec_deg ÓÉ step + ÉÈÇøÄÚ½Ç¶ÈËã³ö£¬ÕâÁ½Ìõ¶¼²»´æÔÚ¡£
+     *
+     * ×¢Òâ£ºelec_deg µÄÁãµãÖ»ÊÇ"»»Ïà²½ 0 µÄ±ß½ç"£¬²»µÈÓÚ×ª×Ó´Å¼« d Öá¡£
+     * d Öá¶ÔÆëÒªµ¥¶À×öÒ»´Î£¨¸ø Id µçÁ÷¿´×ª×ÓÍ£ÔÚÄÄ£©£¬ÕâÀïµÄ½Ç¶ÈÊÇ
+     * "Ïà¶Ôµç½Ç¶È"¡ª¡ªÓÃÀ´¹Û²ì Id/Iq ÊÇ·ñ½âñîÒÑ¾­¹»ÓÃ¡£ */
     hall_est_t est;
     Hall_GetEst(&est);
-    float p  = est.pos_f - 6.0f * floorf(est.pos_f / 6.0f);
-    float th = p * 1.0471976f;              /* 60 ¶È = 1.0471976 rad */
+    float th = est.elec_deg * 0.0174532925f;    /* ¶È -> »¡¶È */
     float c  = cosf(th);
     float s  = sinf(th);
     float id = ialpha * c + ibeta * s;
@@ -1784,10 +1796,13 @@ static void task_report(void)
     if (g_mode == MODE_POS) {
         hall_est_t est;
         Hall_GetEst(&est);
-        printf("[½Ç¶È¹À¼Æ] count=%ld pos_f=%.3f valid=%u ±¾¶ÎÒÑ×ß=%.1f¶È | "
-               "±ßÑØ´¦ÍâÍÆÆ«²î ×î½ü=%.1f¶È ×î´ó=%.1f¶È\r\n",
-               (long)est.count, est.pos_f, est.valid, est.frac_deg,
-               est.err_deg, est.err_max_deg);
+        printf("[½Ç¶È¹À¼Æ] count=%ld pos_f=%.3f elec=%.1f¶È valid=%u ±¾¶ÎÒÑ×ß=%.1f¶È | "
+               "ÍâÍÆÆ«²î ×î½ü=%.1f¶È ×î´ó=%.1f¶È | ÉÈÇø%s w=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f\r\n",
+               (long)est.count, est.pos_f, est.elec_deg, est.valid, est.frac_deg,
+               est.err_deg, est.err_max_deg,
+               est.sector_cal ? "ÒÑ±ê¶¨" : "Î´±ê¶¨",
+               est.sector_w[0], est.sector_w[1], est.sector_w[2],
+               est.sector_w[3], est.sector_w[4], est.sector_w[5]);
     }
 
         if (s_arr_latched) {
@@ -2157,7 +2172,9 @@ static void task_cmd(void)
          * µ±³É"ÒÑÍ£×ª"£¬×ªËÙºã 0¡£»»Ïà×ßµÄÊÇ Hall_OnEdge(raw)£¬²»ÒÀÀµ valid£¬
          * ËùÒÔµç»ú»áÕÕ³£×ªÆğÀ´ -- ÏÖÏó¾ÍÊÇ"ÔÚ×ªµ«¶Á²»µ½ËÙ¶È"¡£ */
         hall_diag_t hd;
+        hall_est_t  he;
         Hall_GetDiag(&hd);
+        Hall_GetEst(&he);
 
         printf("[»ô¶ûÕï¶Ï] raw=%u%u%u live=%u%u%u step=%d dir=%+d count=%ld edges=%lu\r\n",
                (hd.raw >> 2) & 1u, (hd.raw >> 1) & 1u, hd.raw & 1u,
@@ -2168,6 +2185,17 @@ static void task_cmd(void)
                (unsigned)hd.valid, (unsigned)hd.stalled);
         printf("[»ô¶ûÕï¶Ï] cycle_us=%lu (6 ±ßÑØÀÛ¼Ó£¬ÒÑÔÜ %u/6)  -> ×ªËÙÓÃËü£¬²»ÓÃ period_us\r\n",
                (unsigned long)hd.cycle_us, (unsigned)hd.cycle_fill);
+        /* ÁùÉÈÇø¿í¶È±ê¶¨£ºw ¹éÒ»»¯ºóºÍ = 6.0£¬1.00 = µÈ¿í£¨Î´±ê¶¨£©¡£
+         * ±ê¶¨Íê³Éºó w ¾ÍÊÇÊµ²â±ÈÀı£¬Hall_GetEst ÓÃËü¸øÃ¿¸öÉÈÇøµ¥¶ÀËã¿í¶È£¬
+         * Ïûµô"°´ 60 ¶ÈµÈ¿í²åÖµ"´øÀ´µÄ +-20 ¶ÈÏµÍ³Îó²î¡£
+         * µç»ú¸ÕÆğ×ªÊ±"ÒÑÔÜ N/6 ²½"»áÂıÂıÕÇ£¬ÅÜÂú 6 ¸öµçÖÜÆÚºóµ½ 6/6¡£ */
+        printf("[»ô¶ûÕï¶Ï] ÉÈÇø=%s ÒÑÔÜ%u/6²½ w=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f (ºÍÓ¦6.00)\r\n",
+               hd.sector_cal ? "ÒÑ±ê¶¨" : "Î´±ê¶¨", (unsigned)hd.sector_cnt,
+               (double)hd.sector_w[0], (double)hd.sector_w[1], (double)hd.sector_w[2],
+               (double)hd.sector_w[3], (double)hd.sector_w[4], (double)hd.sector_w[5]);
+        printf("[»ô¶ûÕï¶Ï] ½Ç¶È elec=%.1f¶È ±¾ÉÈÇøÒÑ×ß=%.1f¶È valid=%u | ÍâÍÆÆ«²î ×î½ü=%.1f¶È ×î´ó=%.1f¶È\r\n",
+               (double)he.elec_deg, (double)he.frac_deg, (unsigned)he.valid,
+               (double)he.err_deg, (double)he.err_max_deg);
         printf("[»ô¶ûÕï¶Ï] Õ¢ÃÅ: period<150=%u  valid==0=%u  300msÎŞ±ßÑØ=%u  -> rpm=%.1f\r\n",
                (unsigned)hd.gate_period, (unsigned)hd.gate_valid,
                (unsigned)hd.gate_stall,

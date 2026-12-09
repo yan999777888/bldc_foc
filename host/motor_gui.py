@@ -134,6 +134,7 @@ class MotorGUI(tk.Tk):
         self.hist_t = deque(maxlen=600)
         self.hist_rpm = deque(maxlen=600)
         self.hist_i = deque(maxlen=600)
+        self._force_ok = False
         self.t0 = None
         self.last_status = None
 
@@ -266,7 +267,7 @@ class MotorGUI(tk.Tk):
         self.vars = {}
         fields = [("模式", "mode"), ("位置", "pos"), ("转速 rpm", "rpm"),
                   ("IA A", "ia"), ("IB A", "ib"), ("IC A", "ic"),
-                  ("相电流峰值 A", "ipeak"), ("霍尔", "hall"),
+                  ("相电流峰值 A", "ipeak"), ("力电流 A", "iforce"), ("霍尔", "hall"),
                   ("母线 A", "ibus"), ("母线 V", "vbus"), ("温度 ℃", "temp"),
                   ("占空比", "duty"), ("故障", "flags")]
         for i, (label, key) in enumerate(fields):
@@ -380,7 +381,8 @@ class MotorGUI(tk.Tk):
             if st is None:
                 return
             self._update_status(st.ms, st.mode, st.pos, st.rpm, st.ia, st.ib, st.ic,
-                                st.ibus, st.vbus, st.temp, st.duty, st.flags, st.hall)
+                                st.ibus, st.vbus, st.temp, st.duty, st.flags, st.hall,
+                                st.ifa, st.ifb, st.ifc)
         elif text.startswith("$I,"):
             info = parse_info(text)
             self.log(f"固件信息: {info}" if info else text)
@@ -390,7 +392,7 @@ class MotorGUI(tk.Tk):
             self.log(text)
 
     def _update_status(self, ms, mode, pos, rpm, ia, ib, ic, ibus, vbus, temp, duty, flags,
-                       hall=-1):
+                       hall=-1, ifa=0.0, ifb=0.0, ifc=0.0):
         self.vars["mode"].set(MODE_NAMES.get(mode, str(mode)))
         self.vars["pos"].set(str(pos))
         self.vars["rpm"].set(f"{rpm:.1f}")
@@ -398,6 +400,14 @@ class MotorGUI(tk.Tk):
         self.vars["ib"].set(f"{ib:+.2f}")
         self.vars["ic"].set(f"{ic:+.2f}")
         self.vars["ipeak"].set(f"{max(abs(ia), abs(ib), abs(ic)):.2f}")
+
+        # 力估计电流 = (|ia|+|ib|+|ic|) 的 12.8ms 平均 / 2
+        # 六步换相任何时刻两相导通、大小相等方向相反，所以 (a+b+c)/2 就是
+        # 平均导通电流。这一份是 256 点平均，噪声只有相电流的 1/16。
+        # 旧固件（$T 13 字段）没有这三个数，全为 0，此时退回相电流峰值。
+        iforce = (ifa + ifb + ifc) / 2.0
+        self._force_ok = iforce > 0.01
+        self.vars["iforce"].set(f"{iforce:.2f}" if self._force_ok else "--")
         if hall < 0:
             self.vars["hall"].set("--")
         else:
@@ -413,13 +423,17 @@ class MotorGUI(tk.Tk):
             self.t0 = ms
         self.hist_t.append((ms - self.t0) / 1000.0)
         self.hist_rpm.append(rpm)
-        self.hist_i.append(max(abs(ia), abs(ib), abs(ic)))
+        # 有 16 字段（新固件）就画力电流，否则退回相电流峰值。
+        # 两者差很多是正常的：相电流峰值取的是"某一瞬间"的值，力电流是
+        # 12.8ms 平均；空载 300rpm 时前者约 0.1A、后者约 0.9A。
+        self.hist_i.append(iforce if self._force_ok else max(abs(ia), abs(ib), abs(ic)))
 
         if self.csv_writer:
             try:
                 self.csv_writer.writerow([ms, mode, pos, f"{rpm:.1f}", f"{ia:.3f}", f"{ib:.3f}",
                                           f"{ic:.3f}", f"{ibus:.3f}", f"{vbus:.2f}",
-                                          f"{temp:.1f}", f"{duty:.3f}", flags])
+                                          f"{temp:.1f}", f"{duty:.3f}", flags,
+                                          f"{(ifa + ifb + ifc) / 2.0:.3f}"])
             except Exception:                         # noqa: BLE001
                 pass
 
@@ -471,7 +485,8 @@ class MotorGUI(tk.Tk):
         c.create_text(12, 12, anchor="w", fill="#4da3ff",
                       text=f"转速 范围 ±{rpm_max:.0f} rpm", font=("Consolas", 9))
         c.create_text(12, 28, anchor="w", fill="#ff9f43",
-                      text=f"电流 范围 0~{i_max:.1f} A", font=("Consolas", 9))
+                      text=f"{'力电流' if self._force_ok else '相电流峰值'} 0~{i_max:.1f} A",
+                      font=("Consolas", 9))
         c.create_text(w - 12, 12, anchor="e", fill="#666",
                       text="最近 60 s", font=("Consolas", 9))
 
@@ -493,7 +508,7 @@ class MotorGUI(tk.Tk):
         self.csv_fp = open(name, "w", newline="", encoding="utf-8")
         self.csv_writer = csv.writer(self.csv_fp)
         self.csv_writer.writerow(["ms", "mode", "pos", "rpm", "ia", "ib", "ic",
-                                  "ibus", "vbus", "temp", "duty", "flags"])
+                                  "ibus", "vbus", "temp", "duty", "flags", "iforce"])
         self.csv_var.set(os.path.basename(name))
         self.log(f"开始记录 {name}")
 

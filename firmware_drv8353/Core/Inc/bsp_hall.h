@@ -52,6 +52,12 @@ void               Hall_ZeroCount(void);
 /* 超过 timeout_ms 没有跳变 -> 认为堵转/停转 */
 uint8_t            Hall_IsStalled(uint32_t timeout_ms);
 
+/* 转速读数是否可信：6 边沿窗口攒满、确认过有效跳变、且没有停转。
+ * 起转头 6 个边沿（150rpm 时约 100ms）内返回 0 —— 这段时间
+ * Hall_GetSpeedRpm 走的是单边沿回退，读数偏大且滞后，
+ * 速度环不能用它来积分。 */
+uint8_t            Hall_SpeedReady(void);
+
 /* 诊断用：把测速链路上各个闸门的状态一次性取出来。
  * Hall_GetSpeedRpm() 返回 0 有三个互斥原因（period_us<150 / valid==0 /
  * 300ms 无边沿），只打 rpm=0 分不清是哪一个，这里全部暴露。 */

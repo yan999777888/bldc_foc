@@ -861,9 +861,20 @@ static void task_1ms(void)
         if (dmax > SPEED_DUTY_MAX) dmax = SPEED_DUTY_MAX;
         if (dmax < 0.06f)          dmax = 0.06f;
 
-        s_spd_int += SPEED_KI * k * kv * err;
-        if (s_spd_int < -0.20f) s_spd_int = -0.20f;  /* 允许负积分：超调时能快速退饱和 */
-        if (s_spd_int >  0.20f) s_spd_int =  0.20f;
+        /* ---- 转速未就绪时禁止积分 ----
+         * 起转后的头 6 个边沿（150rpm 约 100ms）里，Hall_GetSpeedRpm 走的是
+         * 单边沿回退，读数为 0 或严重滞后。这段时间 err 恒等于 ref，
+         * 积分会按最大值空转，把占空比顶上去。
+         * 2026-12-09 12:25 实测 0->150：反馈一直是 0，占空比被顶到 0.063，
+         * 转速冲到 250（+67%），然后一路刹到 126，再爬回 150。
+         * 这段时间只给前馈，积分清零，等 6 边沿窗口攒满再开始调。 */
+        if (Hall_SpeedReady()) {
+            s_spd_int += SPEED_KI * k * kv * err;
+            if (s_spd_int < -0.20f) s_spd_int = -0.20f;  /* 允许负积分：超调时能快速退 */
+            if (s_spd_int >  0.20f) s_spd_int =  0.20f;
+        } else {
+            s_spd_int = 0.0f;
+        }
 
         float d = d_ff + s_spd_int + SPEED_KP * k * kv * err;
         if (d < 0.0f) d = 0.0f;

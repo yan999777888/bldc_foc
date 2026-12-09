@@ -465,6 +465,14 @@ void Hall_ZeroCount(void)
     __enable_irq();
 }
 
+/* 转速读数是否可信，见头文件说明。只读，不加锁（三个量都是 32 位对齐）。 */
+uint8_t Hall_SpeedReady(void)
+{
+    if (!s_hall.valid) return 0u;
+    if (s_dt_fill < HALL_CYCLE_N) return 0u;
+    return Hall_IsStalled(300u) ? 0u : 1u;
+}
+
 uint8_t Hall_IsStalled(uint32_t timeout_ms)
 {
     if (!s_hall.valid) {

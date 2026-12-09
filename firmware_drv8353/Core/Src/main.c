@@ -340,6 +340,7 @@ static void task_foc_probe(void);
 static void task_report(void);
 static void task_position(void);
 static void task_cmd(void);
+static void noise_probe_tick(void);   /* N 噪声探针，主循环每 1ms 调一次 */
 static void task_telemetry(void);
 
 /* 霍尔/电流异常诊断：只打印，不参与任何控制（见 task_hall_diag 实现处说明） */
@@ -453,6 +454,7 @@ int main(void)
             task_telemetry();
             task_foc_probe();
             task_hall_diag();
+            noise_probe_tick();
         }
         if ((uint32_t)(now - last_5ms) >= 5u) {
             last_5ms = now;
@@ -1852,6 +1854,114 @@ static void task_report(void)
  *  ?         立即打印一次状态
  * ========================================================================== */
 
+/* ==========================================================================
+ *                      相电流噪声探针（N 命令）
+ * ==========================================================================
+ *
+ * 为什么需要它：固件在导出前会扣掉共模 (a+b+c)/3，所以遥测里的 ia/ib/ic
+ * 永远满足 a+b+c = 0 —— 用它们算通道相关性没有意义（算出来必然是
+ * ab=+0.77 / bc=-0.98 这种由约束决定的假值）。要判断噪声是"每根 IOUT
+ * 各自拾取"（差模）还是"地 / 3.3V 在动"（共模），必须在扣共模之前看原始码。
+ *
+ * 用法：
+ *   停机后发 N   -> 模拟前端本底（没有开关，纯前端噪声）
+ *   跑起来发 N   -> 带 PWM 的实际噪声
+ *   两者一减就知道开关贡献了多少。
+ *
+ * 不阻塞：每 1ms 取一拍原始码，取满 200 拍（200ms）再算一次并打印，
+ * 期间 1kHz 控制照常运行；只有最后那一行 printf 占约 10ms。
+ *
+ * 判读：
+ *   |rho| < 0.2  -> 差模，各线独立拾取：加 RC / 绞线 / 缩短走线有效
+ *   |rho| > 0.5  -> 共模，地或 3.3V 在动：先查回流地、去耦，RC 基本无效
+ *   sigma 大小   -> 1 计数 = 0.793mV = 19.8mA（20V/V、2mOhm）
+ */
+#define NOISE_N_DEFAULT   200u
+
+static uint8_t  s_nz_req = 0u;
+static uint16_t s_nz_n   = NOISE_N_DEFAULT;
+static uint16_t s_nz_cnt = 0u;
+static uint32_t s_nz_sum[3];
+static uint64_t s_nz_ss[3];
+static uint64_t s_nz_sab, s_nz_sac, s_nz_sbc;
+static uint16_t s_nz_mn[3], s_nz_mx[3];
+
+static void noise_probe_start(void)
+{
+    s_nz_cnt = 0u;
+    for (uint8_t i = 0u; i < 3u; i++) {
+        s_nz_sum[i] = 0u;
+        s_nz_ss[i]  = 0u;
+        s_nz_mn[i]  = 0xFFFFu;
+        s_nz_mx[i]  = 0u;
+    }
+    s_nz_sab = 0u; s_nz_sac = 0u; s_nz_sbc = 0u;
+    s_nz_req = 1u;
+}
+
+static void noise_probe_tick(void)
+{
+    if (!s_nz_req) {
+        return;
+    }
+
+    uint16_t cur[ADC_CUR_NUM], slow[ADC_SLOW_NUM];
+    uint32_t v[3];
+    ADC_GetRawCodes(cur, slow);
+    v[0] = cur[ADC_CUR_IOUTA];
+    v[1] = cur[ADC_CUR_IOUTB];
+    v[2] = cur[ADC_CUR_IOUTC];
+
+    for (uint8_t i = 0u; i < 3u; i++) {
+        s_nz_sum[i] += v[i];
+        s_nz_ss[i]  += (uint64_t)v[i] * (uint64_t)v[i];
+        if ((uint16_t)v[i] < s_nz_mn[i]) { s_nz_mn[i] = (uint16_t)v[i]; }
+        if ((uint16_t)v[i] > s_nz_mx[i]) { s_nz_mx[i] = (uint16_t)v[i]; }
+    }
+    s_nz_sab += (uint64_t)v[0] * (uint64_t)v[1];
+    s_nz_sac += (uint64_t)v[0] * (uint64_t)v[2];
+    s_nz_sbc += (uint64_t)v[1] * (uint64_t)v[2];
+
+    if (++s_nz_cnt < s_nz_n) {
+        return;
+    }
+    s_nz_req = 0u;
+
+    /* 用 double：n x 4095^2 = 3.4e9 已超 float 的 24 位有效数字，
+     * 平方和减均值平方这种相减在 float 下会直接变成负数（标定那处也踩过）。 */
+    double inv = 1.0 / (double)s_nz_cnt;
+    double m[3], sd[3];
+    for (uint8_t i = 0u; i < 3u; i++) {
+        m[i] = (double)s_nz_sum[i] * inv;
+        double var = (double)s_nz_ss[i] * inv - m[i] * m[i];
+        sd[i] = (var > 0.0) ? sqrt(var) : 0.0;
+    }
+    double cab = (double)s_nz_sab * inv - m[0] * m[1];
+    double cac = (double)s_nz_sac * inv - m[0] * m[2];
+    double cbc = (double)s_nz_sbc * inv - m[1] * m[2];
+    double rab = (sd[0] > 0.0 && sd[1] > 0.0) ? cab / (sd[0] * sd[1]) : 0.0;
+    double rac = (sd[0] > 0.0 && sd[2] > 0.0) ? cac / (sd[0] * sd[2]) : 0.0;
+    double rbc = (sd[1] > 0.0 && sd[2] > 0.0) ? cbc / (sd[1] * sd[2]) : 0.0;
+
+    double rmax = fabs(rab);
+    if (fabs(rac) > rmax) { rmax = fabs(rac); }
+    if (fabs(rbc) > rmax) { rmax = fabs(rbc); }
+
+    printf("[噪声] n=%u duty=%.0f%% rpm=%.0f | sigma=%.0f/%.0f/%.0f 计数 = %.2f/%.2f/%.2f A | "
+           "峰峰=%.0f/%.0f/%.0f | rho=%.2f/%.2f/%.2f | %s\r\n",
+           (unsigned)s_nz_cnt,
+           (double)(s_duty * 100.0f),
+           (double)Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
+           sd[0], sd[1], sd[2],
+           sd[0] * 0.0198, sd[1] * 0.0198, sd[2] * 0.0198,
+           (double)(s_nz_mx[0] - s_nz_mn[0]),
+           (double)(s_nz_mx[1] - s_nz_mn[1]),
+           (double)(s_nz_mx[2] - s_nz_mn[2]),
+           rab, rac, rbc,
+           (rmax > 0.5) ? "共模(查地/3.3V, RC无效)" :
+           (rmax > 0.2) ? "混合(先查地, 再考虑RC)" : "差模(各线独立, RC有效)");
+}
+
 static void task_cmd(void)
 {
     proto_cmd_t c = PROTO_Poll();
@@ -1986,6 +2096,13 @@ static void task_cmd(void)
         printf("           nFAULT=低  -> 驱动芯片在报故障，查相线短路/自举电容/供电\r\n");
         break;
     }
+
+    case CMD_NOISE:
+        /* 只置标志，采样在 1kHz 任务里做，不阻塞控制 */
+        noise_probe_start();
+        printf("[噪声] 开始采集 %u 拍（每 1ms 一拍，扣共模之前的原始码）\r\n",
+               (unsigned)NOISE_N_DEFAULT);
+        break;
 
     case CMD_HALL_DIAG: {
         /* 专门用来定位"电机在转但转速恒为 0"。

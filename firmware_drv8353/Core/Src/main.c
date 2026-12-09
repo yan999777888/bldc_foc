@@ -1943,23 +1943,37 @@ static void noise_probe_tick(void)
     double rac = (sd[0] > 0.0 && sd[2] > 0.0) ? cac / (sd[0] * sd[2]) : 0.0;
     double rbc = (sd[1] > 0.0 && sd[2] > 0.0) ? cbc / (sd[1] * sd[2]) : 0.0;
 
-    double rmax = fabs(rab);
-    if (fabs(rac) > rmax) { rmax = fabs(rac); }
-    if (fabs(rbc) > rmax) { rmax = fabs(rbc); }
+    /* ---- 共模噪声：这才是判断"差模还是共模"的正确量 ----
+     *
+     * 不能用 rho 判：三相电流在物理上恒满足 ia+ib+ic = 0（无中线），
+     * 三条曲线天然线性相关，rho 必然出现 -0.7~-1.0 这种值。
+     * 2026-12-09 17:31 就因此误判成"共模"：rho=0.14/-0.78/-0.01，
+     * 但那是 A、C 两相在互相补偿，不是共模耦合。
+     *
+     * 正确的量是"原始码三路之和"的抖动：真电流之和恒为 0，
+     * 所以 (a+b+c) 剩下的就是共模误差（含三路零点的相对差）。
+     *   var((a+b+c)/3) = [Σa²+Σb²+Σc²+2(Σab+Σac+Σbc)]/(9n) - m_cm²
+     */
+    double sum_sq = (double)s_nz_ss[0] + (double)s_nz_ss[1] + (double)s_nz_ss[2]
+                  + 2.0 * ((double)s_nz_sab + (double)s_nz_sac + (double)s_nz_sbc);
+    double m_cm   = (m[0] + m[1] + m[2]) / 3.0;
+    double var_cm = sum_sq / (9.0 * (double)s_nz_cnt) - m_cm * m_cm;
+    double sd_cm  = (var_cm > 0.0) ? sqrt(var_cm) : 0.0;
+
+    double sd_avg = (sd[0] + sd[1] + sd[2]) / 3.0;
+    double cm_ratio = (sd_avg > 0.0) ? (sd_cm / sd_avg) : 0.0;
 
     printf("[噪声] n=%u duty=%.0f%% rpm=%.0f | sigma=%.0f/%.0f/%.0f 计数 = %.2f/%.2f/%.2f A | "
-           "峰峰=%.0f/%.0f/%.0f | rho=%.2f/%.2f/%.2f | %s\r\n",
+           "均值=%.0f/%.0f/%.0f | 共模sigma=%.0f(%.0f%%) | %s\r\n",
            (unsigned)s_nz_cnt,
            (double)(s_duty * 100.0f),
            (double)Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
            sd[0], sd[1], sd[2],
            sd[0] * 0.0198, sd[1] * 0.0198, sd[2] * 0.0198,
-           (double)(s_nz_mx[0] - s_nz_mn[0]),
-           (double)(s_nz_mx[1] - s_nz_mn[1]),
-           (double)(s_nz_mx[2] - s_nz_mn[2]),
-           rab, rac, rbc,
-           (rmax > 0.5) ? "共模(查地/3.3V, RC无效)" :
-           (rmax > 0.2) ? "混合(先查地, 再考虑RC)" : "差模(各线独立, RC有效)");
+           m[0], m[1], m[2],
+           sd_cm, cm_ratio * 100.0,
+           (cm_ratio > 0.6) ? "共模为主(查地/3.3V, RC无效)" :
+           (cm_ratio > 0.3) ? "混合(先查地, 再考虑RC)" : "差模为主(各线独立, RC有效)");
 }
 
 static void task_cmd(void)

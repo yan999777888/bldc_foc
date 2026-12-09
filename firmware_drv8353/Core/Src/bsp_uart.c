@@ -18,7 +18,11 @@
 UART_HandleTypeDef huart_dbg;
 
 /* ---- 接收环形缓冲：上位机下发行指令（P/V/S/Z/?） ---- */
-#define UART_RX_SIZE   64
+/* 128 字节（原 64）。115200 下 64 字节约 5.6ms 就满，而主循环里
+ * task_report / 诊断行一次阻塞十几到二十几毫秒；一旦 ring 满，
+ * 接收中断会直接丢字节（见下面"满了就丢"），命令就整条丢掉。
+ * 2026-12-09 12:37 的 4.2 里 V450 没生效，怀疑就是这个。 */
+#define UART_RX_SIZE   128
 static volatile uint8_t s_rx_buf[UART_RX_SIZE];
 static volatile uint8_t s_rx_head = 0;
 static volatile uint8_t s_rx_tail = 0;

@@ -1734,6 +1734,12 @@ static void task_cmd(void)
         if (c.arg >  SPEED_RPM_ABS_MAX) c.arg =  SPEED_RPM_ABS_MAX;
         if (c.arg < -SPEED_RPM_ABS_MAX) c.arg = -SPEED_RPM_ABS_MAX;
         s_spd_target = (float)c.arg;          /* 负数 = 反转 */
+        /* 回显：确认命令真的到了。
+         * 2026-12-09 12:37 的 4.2 里 450 段一直停在 150rpm、duty 恒 0.047，
+         * 但分不清是"命令没收到"还是"收到了没跟上去"。这一行把两者分开：
+         * 有这行 = 命令到了；没有 = 命令在路上丢了（查 UART_RX_SIZE / 接线）。
+         * 只有 20 来字符，1.7ms，不影响控制。 */
+        printf("[速度] 目标 -> %ld rpm\r\n", (long)c.arg);
 
         if (g_mode != MODE_HALL) {
             motor_start(MODE_HALL);

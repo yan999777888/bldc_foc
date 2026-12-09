@@ -134,6 +134,7 @@ class MotorGUI(tk.Tk):
         self.hist_t = deque(maxlen=600)
         self.hist_rpm = deque(maxlen=600)
         self.hist_i = deque(maxlen=600)
+        self.hist_ibus = deque(maxlen=600)
         self._force_ok = False
         self.t0 = None
         self.last_status = None
@@ -423,9 +424,10 @@ class MotorGUI(tk.Tk):
             self.t0 = ms
         self.hist_t.append((ms - self.t0) / 1000.0)
         self.hist_rpm.append(rpm)
-        # 曲线画母线电流 —— 和外部电流表量的是同一个量，可以直接对照。
-        # （相电流峰值 / 力电流仍显示在右侧状态栏，它们不是"总电流"。）
-        self.hist_i.append(ibus)
+        # 两条电流曲线分开画：中间带是力电流（无 16 字段时退回相电流峰值），
+        # 下面带是母线电流 —— 后者和外部电流表是同一个量，可直接对照。
+        self.hist_i.append(iforce if self._force_ok else max(abs(ia), abs(ib), abs(ic)))
+        self.hist_ibus.append(ibus)
 
         if self.csv_writer:
             try:
@@ -454,38 +456,52 @@ class MotorGUI(tk.Tk):
         def x_of(t):
             return 8 + (t - t_min) / max(t_max - t_min, 0.1) * (w - 16)
 
-        # 网格
-        for i in range(5):
-            y = 8 + i * (h - 16) / 4
-            c.create_line(8, y, w - 8, y, fill="#222")
-
-        # 转速（按 ±最大绝对值缩放）
+        # 三条曲线分三个横带，各自独立量程（母线只有零点几安，和相电流差一个量级，
+        # 共用一根轴会把母线压成一条直线）。
         rpm_max = max(max(abs(v) for v in self.hist_rpm), 100.0)
+        i_max   = max(max(self.hist_i), 1.0)
+        b_max   = max(max(self.hist_ibus), 0.1)
+
+        m = 8.0
+        band = (h - 2.0 * m) / 3.0
+        tops = [m, m + band, m + 2.0 * band]
+        bots = [m + band, m + 2.0 * band, h - m]
+
+        for y in (bots[0], bots[1]):
+            c.create_line(8, y, w - 8, y, fill="#2a2a2a")
+
+        # 转速（带内对称缩放）
+        cy = (tops[0] + bots[0]) / 2.0
         pts = []
         for t, v in zip(self.hist_t, self.hist_rpm):
             if t < t_min:
                 continue
-            y = h / 2 - (v / rpm_max) * (h / 2 - 12)
+            y = cy - (v / rpm_max) * (band / 2 - 6)
             pts.extend([x_of(t), y])
         if len(pts) >= 4:
             c.create_line(*pts, fill="#4da3ff", width=2)
 
-        # 电流（单独缩放，画在下方区域）
-        i_max = max(max(self.hist_i), 1.0)
-        pts = []
-        for t, v in zip(self.hist_t, self.hist_i):
-            if t < t_min:
-                continue
-            y = h - 12 - (v / i_max) * (h / 2 - 12)
-            pts.extend([x_of(t), y])
-        if len(pts) >= 4:
-            c.create_line(*pts, fill="#ff9f43", width=1)
+        def draw_band(hist, vmax, top, bot, color):
+            pts = []
+            for t, v in zip(self.hist_t, hist):
+                if t < t_min:
+                    continue
+                y = bot - 4 - (v / vmax) * (bot - top - 8)
+                pts.extend([x_of(t), y])
+            if len(pts) >= 4:
+                c.create_line(*pts, fill=color, width=1)
 
-        c.create_text(12, 12, anchor="w", fill="#4da3ff",
-                      text=f"转速 范围 ±{rpm_max:.0f} rpm", font=("Consolas", 9))
-        c.create_text(12, 28, anchor="w", fill="#ff9f43",
-                      text=f"母线电流 0~{i_max:.1f} A", font=("Consolas", 9))
-        c.create_text(w - 12, 12, anchor="e", fill="#666",
+        draw_band([v for v in self.hist_i], i_max, tops[1], bots[1], "#ff9f43")
+        draw_band([v for v in self.hist_ibus], b_max, tops[2], bots[2], "#2ecc71")
+
+        c.create_text(12, tops[0] + 10, anchor="w", fill="#4da3ff",
+                      text=f"转速 ±{rpm_max:.0f} rpm", font=("Consolas", 9))
+        c.create_text(12, tops[1] + 10, anchor="w", fill="#ff9f43",
+                      text=("力电流" if self._force_ok else "相电流峰值") + f" 0~{i_max:.2f} A",
+                      font=("Consolas", 9))
+        c.create_text(12, tops[2] + 10, anchor="w", fill="#2ecc71",
+                      text=f"母线电流 0~{b_max:.2f} A", font=("Consolas", 9))
+        c.create_text(w - 12, tops[0] + 10, anchor="e", fill="#666",
                       text="最近 60 s", font=("Consolas", 9))
 
         self.after(100, self._redraw_plot)

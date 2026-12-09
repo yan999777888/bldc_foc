@@ -974,16 +974,33 @@ static void task_1ms(void)
          * 重新写成"刚好能产生这个输出"的值（integral tracking）。
          * 未限幅时 d == d_unsat，积分保持纯积分，行为与原来一致；
          * 限幅时积分跟着输出走，退出限幅立刻恢复线性，不需要等待。 */
-        float p_term = SPEED_KP * k * kv * err;
         uint8_t ready = Hall_SpeedReady();
+        /* ---- 未就绪时 P 也要冻结 ----
+         *
+         * 原来只冻结积分，P 照算。起转头 6 个边沿里读数是 0，
+         * err = 150 恒定，P 直接给出 150 x 1.25e-4 = 0.019 的占空比，
+         * 叠在前馈 0.049 上变成 0.072 —— 而 150rpm 稳态只需要 0.047。
+         *
+         * 2026-12-09 16:44 的 4.2as 实测：
+         *   t=7424  rpm 读数 1.8    duty 0.058
+         *   t=7474  rpm 读数 193.6  duty 0.072   <- 占空比早就过头了
+         *   t=7524  rpm 读数 236.9  duty 0.045   <- 转速峰 +58%
+         *   t=7624  rpm 读数 154.3
+         * 同期 pos 增量是 +2/+5/+4/+3，说明转子确实冲到了 250 左右。
+         *
+         * 冻结 P 之后这段时间就是纯电压模式：输出 = 前馈 = 0.049，
+         * 正好是 150rpm 的稳态占空比。转速自己爬到 150，等 6 边沿窗口
+         * 攒满（150rpm 约 100ms）再交给 PI 修残差，交接时 err 已经很小。 */
+        float p_term = ready ? (SPEED_KP * k * kv * err) : 0.0f;
         float dint = ready ? (SPEED_KI * k * kv * err) : 0.0f;
 
-        if (!ready) {
-            /* 起转头 6 个边沿内转速读数不可信，只给前馈 */
-            s_spd_int = 0.0f;
-        } else {
+        if (ready) {
             s_spd_int += dint;
         }
+        /* 未就绪时冻结积分，不清零。
+         * motor_start() 里已经清过一次；运行中偶尔有一次间隔被作废
+         * （毛刺/非法态会让 cycle_fill 归零）不该把学到的稳态修正量抹掉，
+         * 否则 33~100ms 内输出退化成纯前馈，转速掉一下再补回来。 */
 
         float d_unsat = d_ff + s_spd_int + p_term;
         float d = d_unsat;
@@ -1442,7 +1459,15 @@ static void task_hall_diag(void)
      * 300ms 一行等于 6% 的时间 1kHz 环路（含过流/故障保护）停着 —— 诊断本身
      * 就在制造抖动。1 秒一行降到 1.9%。 */
     #define DIAG_REPEAT_MS  1000u
-    #define DIAG_COLLAPSE_A 0.25f       /* 相电流峰值低于此值判为塌陷 */
+    /* 塌陷判据改成相对量（2026-12-09）。
+     * 原先是绝对阈值 peak < 0.25A，但无载 450rpm 稳态相电流本来就只有
+     * 0.03~0.05A（16:44 实测 I32 = -45/21/23 mA），于是每秒误报一行 why=C，
+     * 每行 18.7ms 阻塞 —— 诊断自己在扰动环路。
+     * 现在的判据："占空比明显高于该转速应有的值，电流却仍然接近 0"，
+     * 只有电压没变成电流（断相 / 驱动没真开通 / 采样掉线）才会成立。 */
+    #define DIAG_COLLAPSE_A     0.15f   /* 电流仍低于此值才算"没电流" */
+    #define DIAG_COLLAPSE_DK    1.5f    /* 占空比超过期望值的倍数 */
+    #define DIAG_COLLAPSE_DB    0.02f   /* 再加这么多绝对余量 */
     /* 离散度阈值 70%（原来 25%）。
      * 25% 是照"霍尔片贴装误差 ±1~2 度"定的，但这台电机不是这个量级：
      * 2026-12-09 实测 450rpm 稳态 dt=4500/6800/4950/5000/6600/5250，
@@ -1511,7 +1536,14 @@ static void task_hall_diag(void)
     }
 
     /* 两条异常 */
-    collapse = (DRV_IsEnabled() && peak < DIAG_COLLAPSE_A) ? 1u : 0u;
+    {
+        float kv_d  = 24.0f / ((s_smp.vbus > 6.0f) ? s_smp.vbus : 24.0f);
+        float exp_d = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS) * kv_d
+                      / SPEED_RPM_PER_DUTY_24V + SPEED_DUTY_OFS;
+        collapse = (DRV_IsEnabled() && exp_d > 0.02f
+                    && s_duty > exp_d * DIAG_COLLAPSE_DK + DIAG_COLLAPSE_DB
+                    && peak < DIAG_COLLAPSE_A) ? 1u : 0u;
+    }
     hallbad  = (hd.cycle_fill >= 6u && spread > DIAG_SPREAD_PCT) ? 1u : 0u;
 
     if (collapse || hallbad) {

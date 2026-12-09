@@ -302,14 +302,23 @@ float Hall_GetSpeedRpm(uint8_t pole_pairs)
      * 起步头 6 个边沿（150rpm 时约 100ms）没有完整电周期可用，
      * 用一阶平滑后的单间隔顶一下，保证起转阶段速度环有读数。 */
     if (s_dt_fill < HALL_CYCLE_N) {
-        uint32_t p = s_hall.period_us;
+        /* 用"已经收到的这几个间隔的平均"折算一个电周期，而不是只看最后一个
+         * 间隔（s_hall.period_us）。
+         *
+         * 单间隔估计对这台电机误差达 +-20%：6 个间隔在 450rpm 是
+         * 4500/6800/4950/5000/6600/5250，最长比最短长 51%。起转时正好先碰到
+         * 哪一段就报哪个值，遥测上就是一个 M 形的假波动
+         * （2026-12-09 16:44 的 4.2as：读数 1.8 -> 193.6 -> 236.9 -> 187.3，
+         *   而 pos 增量对应的是 100 -> 250 -> 200 -> 150）。
+         *
+         * 用平均：fill=1 时等价于原来；fill=4 时已经能消掉大部分不对称。
+         * 这段时间速度环是纯电压模式（P/I 都冻结），所以只影响显示与就绪判断。 */
+        uint32_t n = s_dt_fill;
+        uint32_t p;
+        if (n == 0u || s_dt_sum == 0u) return 0.0f;
+        p = s_dt_sum / n * HALL_CYCLE_N;
         if (p < 150u) return 0.0f;
-        since = TIME_Micros() - s_hall.last_us;
-        /* 门槛从 1.25x 抬到 2.0x：这台电机 6 个间隔的比例实测达 1.51
-         * （450rpm: 4500/6800/4950/5000/6600/5250 us），用 1.25x 会在每个
-         * 长间隔里误判成"缺边沿"，把读数往下压 20%。 */
-        if (since > (p << 1)) p = since;
-        return 60000000.0f / ((float)p * 6.0f * (float)pole_pairs);
+        return 60000000.0f / ((float)p * (float)pole_pairs);
     }
 
     cyc   = s_dt_sum;                    /* 最近 6 个间隔之和 = 一个电周期 */

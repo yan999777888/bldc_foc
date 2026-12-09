@@ -2097,6 +2097,22 @@ static void task_cmd(void)
         break;
     }
 
+    case CMD_SAMPLE_PT: {
+        /* K <counts>：0 = 固定 35.1us（默认）；n = 动态，高边关断后 n 个计数
+         * 1 计数 = 5.95ns，250 计数 = 1.5us。 */
+        uint16_t g = (c.arg <= 0) ? 0u : (uint16_t)((c.arg > 4000) ? 4000 : c.arg);
+        DRV_SetSampleGuard(g);
+        if (g == 0u) {
+            printf("[采样点] 固定模式 t=35.1us（ARR-%u）\r\n", (unsigned)DRV_SAMPLE_BACK);
+        } else {
+            printf("[采样点] 动态模式：高边关断 + %u 计数 = %.2f us；当前 duty=%.1f%% -> t=%.2f us\r\n",
+                   (unsigned)g, (double)(g * 0.00595),
+                   (double)(DRV_GetDuty() * 100.0f),
+                   (double)(DRV_GetDuty() * 50.0f + g * 0.00595));
+        }
+        break;
+    }
+
     case CMD_NOISE:
         /* 只置标志，采样在 1kHz 任务里做，不阻塞控制 */
         noise_probe_start();

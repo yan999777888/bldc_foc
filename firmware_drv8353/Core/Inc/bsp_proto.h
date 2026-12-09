@@ -39,6 +39,7 @@ typedef enum {
     CMD_EN_DIAG,    /* E         只使能不开栅极，连打原始码（诊断模拟量链路） */
     CMD_HALL_DIAG,  /* H         打印霍尔/测速内部状态（诊断转速恒 0） */
     CMD_NOISE,      /* N         相电流噪声探针：σ/峰峰/通道相关系数（不阻塞） */
+    CMD_SAMPLE_PT,  /* K <counts> 采样时刻：0=固定 35.1us，n=高边关断后 n 计数 */
     CMD_KP,         /* A <kp*1000> 电流环 Kp 在线整定 */
     CMD_KI,         /* B <ki*1e6>  电流环 Ki 在线整定 */
     CMD_BAD

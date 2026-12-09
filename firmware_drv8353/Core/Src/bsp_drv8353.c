@@ -252,6 +252,53 @@ uint8_t DRV_IsFault(void)
 
 /* ---------------- 占空比 ---------------- */
 
+/* ==========================================================================
+ *  采样时刻：为什么它比噪声更要紧
+ * ==========================================================================
+ *
+ * 当前固定采样点 t = 35.1us（ARR - 2500）。占空比 8.7% 时高边在 4.4us 就关断了，
+ * 下桥从 4.4us 一直导通到 50us —— 采样点落在"续流已经衰减完"的尾部。
+ *
+ * 2026-12-09 17:2x 实测（300rpm、duty 8.7%）：
+ *   母线电流 174mA / 占空比 8.7% = 导通期相电流约 2.0A
+ *   而三相读数只有 0.116A  —— 差 17 倍，不是噪声，是采在尾巴上。
+ *
+ * 折算：相电感约 0.1mH，48V 下电流从 2A 衰减到 0 只要 30~40us，
+ * 35.1us 已经见底。所以这个采样点只在高占空比时才采到有效值。
+ *
+ * 动态模式把采样点改成"高边关断后再等 guard 个计数"（CCR4 = duty + guard），
+ * 这样不论占空比多少，都在电流峰值附近采，读数才是真的。
+ * 代价：贴近开关沿，振铃更近，guard 不能太小（先试 250 计数 = 1.5us）。
+ */
+static uint16_t s_sample_guard = 0u;
+
+void DRV_SetSampleGuard(uint16_t counts)
+{
+    s_sample_guard = (counts > 4000u) ? 4000u : counts;
+}
+
+uint16_t DRV_GetSampleGuard(void)
+{
+    return s_sample_guard;
+}
+
+void DRV_UpdateSamplePoint(void)
+{
+    uint32_t arr = TIM1->ARR;
+    uint32_t ccr;
+
+    if (s_sample_guard == 0u) {
+        ccr = arr - DRV_SAMPLE_BACK;            /* 固定模式，与原来逐位一致 */
+    } else {
+        ccr = (uint32_t)s_ccr + (uint32_t)s_sample_guard;
+        /* 3 路电流转换 = 3 x (28+12) = 120 周期，末尾留 40 周期余量 */
+        if (ccr > (arr - 160u)) {
+            ccr = arr - 160u;
+        }
+    }
+    TIM1->CCR4 = ccr;
+}
+
 void DRV_SetDuty(float duty)
 {
     if (duty < 0.0f) duty = 0.0f;
@@ -261,6 +308,8 @@ void DRV_SetDuty(float duty)
     /* 只更新当前真正走 PWM 的那一相，其余两相 CCR 保持 0。
      * 注意用 s_pwm_ph 而不是 STEP_TBL[s_step].pwm：反转时两者不是同一相。 */
     phase_ccr(s_pwm_ph, s_ccr);
+    /* CCR4 跟着 duty 走（固定模式下这里等价于原值，不变） */
+    DRV_UpdateSamplePoint();
 }
 
 float DRV_GetDuty(void)

@@ -62,6 +62,14 @@ uint8_t DRV_IsFault(void);
 
 /* 设置当前步的占空比（0.0~1.0），运行中可随时调用 */
 void    DRV_SetDuty(float duty);
+
+/* 采样时刻（ADC 触发的 CCR4）。
+ *   counts = 0  -> 固定模式：ARR - DRV_SAMPLE_BACK（t = 35.1us，上电默认）
+ *   counts > 0  -> 动态模式：高边关断后再等 counts 个计数（1 计数 = 5.95ns）
+ * 动态模式让采样点始终贴着开关沿，不受占空比影响 —— 详见 .c 里的说明。 */
+void     DRV_SetSampleGuard(uint16_t counts);
+uint16_t DRV_GetSampleGuard(void);
+void     DRV_UpdateSamplePoint(void);
 float   DRV_GetDuty(void);
 
 /* 六步换相：step = 0~5（开环用），hall = 3bit 霍尔原始值（闭环用） */

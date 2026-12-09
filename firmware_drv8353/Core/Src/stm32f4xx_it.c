@@ -23,6 +23,7 @@
 #include "bsp_hall.h"
 #include "bsp_uart.h"
 #include "bsp_ctrl.h"
+#include <stdio.h>
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 /* USER CODE END Includes */
@@ -87,8 +88,45 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
+  {
+    /* 原来这里是空的 while(1)：一旦硬件异常，串口一个字都不出，
+     * 现场表现就是"程序没跑起来"。这里把故障现场直接打出来。
+     *
+     * 不用 printf：异常时堆栈/重入状态都不可信，printf 的参数展开
+     * （35 个变参以上要走栈）可能再触发一次故障。这里 snprintf 到
+     * 固定缓冲，再用 50ms 短超时直发，发不出去就算了。
+     *
+     * 取栈帧：本工程没有 RTOS、也没有任何地方用 PSP，所以线程态和中断态
+     * 的异常栈帧一律在 MSP 上，直接取 MSP 即可，不必解析 EXC_RETURN
+     * （AC5 的 CMSIS 里没有 __get_LR 的声明）。
+     * 栈帧顺序固定为 R0,R1,R2,R3,R12,LR,PC,xPSR。
+     * 带 FPU 的扩展帧额外压 S0~S15/FPSCR 在更高地址，不影响前 8 个字。 */
+    uint32_t msp = __get_MSP();
+    uint32_t *f  = (uint32_t *)msp;
+    char     buf[260];
+    int      n;
 
-  /* USER CODE END HardFault_IRQn 0 */
+    n = snprintf(buf, sizeof(buf),
+        "\r\n[HARDFAULT] PC=%08lX LR=%08lX xPSR=%08lX\r\n"
+        "  CFSR=%08lX HFSR=%08lX\r\n"
+        "  MMFAR=%08lX BFAR=%08lX\r\n"
+        "  R0=%08lX R1=%08lX R2=%08lX R3=%08lX R12=%08lX\r\n"
+        "  sp=%08lX\r\n"
+        "  判读: CFSR bit0-7=IACCVIOL/PRECISERR 等; bit25=DIVBYZERO; "
+        "HFSR bit30=FORCED(由上面某项触发)\r\n",
+        (unsigned long)f[6], (unsigned long)f[5], (unsigned long)f[7],
+        (unsigned long)SCB->CFSR, (unsigned long)SCB->HFSR,
+        (unsigned long)SCB->MMFAR, (unsigned long)SCB->BFAR,
+        (unsigned long)f[0], (unsigned long)f[1], (unsigned long)f[2],
+        (unsigned long)f[3], (unsigned long)f[4],
+        (unsigned long)msp);
+
+    if (n > 0 && n < (int)sizeof(buf)) {
+        HAL_UART_Transmit(&huart_dbg, (uint8_t *)buf, (uint16_t)n, 50u);
+    }
+    __DSB();
+  }
+  /* 故障后必须停住：继续跑下去只会把功率级带进不确定状态 */
   while (1)
   {
     /* USER CODE BEGIN W1_HardFault_IRQn 0 */

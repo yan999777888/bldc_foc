@@ -94,13 +94,24 @@
 #define SPEED_KP                0.0008f /* 每 rpm 误差给多少占空比 */
 #define SPEED_KI                0.00003f/* 积分，1kHz 调用 */
 #define SPEED_REF_RAMP_RPM_PER_MS 1.0f   /* 目标转速斜坡：每毫秒最多变这么多 rpm */
-#define SPEED_DUTY_MAX          0.35f   /* 占空比上限，防止堵转时硬顶 */
+/* 速度环占空比硬上限 0.68。
+ * 不是拍脑袋：DRV_SAMPLE_BACK=2500 决定了采样点在 t=35.1us，而上桥在
+ * duty x 50us 关断，只有 duty < 0.70 时采样点才落在下桥导通段里。
+ * 再高就采不到相电流（电流环和保护会读到假值），所以要提速必须先把
+ * DRV_SAMPLE_BACK 改小并重测 3.2，不能只抬这个数。
+ * 0.68 x 3530 ≈ 2400rpm，这就是当前采样方案下的转速天花板。 */
+#define SPEED_DUTY_MAX          0.68f
 
 /* 低速降增益：霍尔测速的群延迟和转速成反比（6 边沿累加 = 2.5 个边沿间隔，
  * 450rpm 时 14ms、300rpm 时 28ms、150rpm 时 42ms）。增益不跟着降，低速时
  * "环路增益 / 延迟"成倍偏高，必然振荡。增益按 rpm / SPEED_GAIN_REF_RPM 缩放，
  * 下限 SPEED_GAIN_MIN（起转时 rpm=0，不能把增益压到 0），
  * SPEED_GAIN_REF_RPM 以上不缩放 —— 那一段本来就稳，不要去碰。 */
+/* 稳态占空比 = 转速 / 本常量。它与母线电压成正比：
+ * 24V 台架实测 300rpm 稳态占空比 0.17 -> 1765 rpm/占空比；
+ * 换算到 48V 是 3530，正好对上 2026-12-09 实测的 451rpm @ 0.13。
+ * 前馈用它，PI 只修残差。 */
+#define SPEED_RPM_PER_DUTY_24V  1765.0f
 #define SPEED_GAIN_REF_RPM      300.0f
 #define SPEED_GAIN_MIN          0.3f
 #define SPEED_REV_RPM           60.0f   /* 低于这个转速才允许换向 */
@@ -835,13 +846,26 @@ static void task_1ms(void)
         float kv = 24.0f / ((s_smp.vbus > 6.0f) ? s_smp.vbus : 24.0f);
         if (kv > 2.5f)  kv = 2.5f;      /* 低压时别把增益抬太猛 */
         if (kv < 0.15f) kv = 0.15f;     /* 高压时别把增益压没 */
-        float dmax = SPEED_DUTY_MAX * kv;
+        /* ---- 前馈：稳态占空比直接算出来 ----
+         * 起转阶段 PI 从 0 开始积分，必然先凹后冲；把稳态那部分先给上，
+         * PI 只修残差，超调和凹坑都能压下去。 */
+        float rpm_per_duty = SPEED_RPM_PER_DUTY_24V / kv;   /* kv=24/V -> 等于 V/24 */
+        float d_ff = fabsf(s_spd_ref) / rpm_per_duty;
+
+        /* ---- 上限随目标走 ----
+         * 原来是固定值：上一版把它乘了 kv，48V 下变成 0.175，
+         * 0.175 x 3530 ≈ 620rpm —— 这就是"只能跑到 600 多"的直接原因。
+         * 现在给前馈的 1.8 倍余量，既能顶到高速，又不至于让积分在
+         * 饱和区里卷死（之前 0~649rpm 那个极限环就是卷死造成的）。 */
+        float dmax = d_ff * 1.8f + 0.04f;
+        if (dmax > SPEED_DUTY_MAX) dmax = SPEED_DUTY_MAX;
+        if (dmax < 0.06f)          dmax = 0.06f;
 
         s_spd_int += SPEED_KI * k * kv * err;
-        if (s_spd_int < 0.0f) s_spd_int = 0.0f;
-        if (s_spd_int > dmax) s_spd_int = dmax;
+        if (s_spd_int < -0.20f) s_spd_int = -0.20f;  /* 允许负积分：超调时能快速退饱和 */
+        if (s_spd_int >  0.20f) s_spd_int =  0.20f;
 
-        float d = s_spd_int + SPEED_KP * k * kv * err;
+        float d = d_ff + s_spd_int + SPEED_KP * k * kv * err;
         if (d < 0.0f) d = 0.0f;
         if (d > dmax) d = dmax;
 

@@ -1057,15 +1057,22 @@ def t_speed_lowjit(m: MotorController) -> Result:
         ratio = m_std / p_std if p_std > 0.3 else 0.0
         worst_ratio = max(worst_ratio, ratio)
 
+        # pos 反算的量化底噪：500ms 窗口里 1 个 count = 5rpm。
+        # 帧边界上少算/多算一个边沿就会让 std 顶到 4~5rpm，
+        # 这是采样分配问题，不是转子在抖 —— 拿它当门槛才不会误判。
+        q_floor = 2500.0 / 500.0
         lines.append(
             f"{tgt}rpm：读数 {m_mean:.0f}±{m_std:.1f}（{m_lo:.0f}~{m_hi:.0f}）  "
-            f"pos 反算 {p_mean:.0f}±{p_std:.1f}（{p_lo:.0f}~{p_hi:.0f}）  "
+            f"pos 反算 {p_mean:.0f}±{p_std:.1f}（{p_lo:.0f}~{p_hi:.0f}，量化底噪 ±{q_floor:.0f}）  "
             f"主频≈{f0:.1f}Hz"
         )
         if abs(p_mean - tgt) > 8.0:
             bad.append(f"{tgt}rpm 真实平均 {p_mean:.0f}，偏离目标 {p_mean - tgt:+.0f}")
-        if p_std > 8.0:
-            bad.append(f"{tgt}rpm 真实转速标准差 {p_std:.1f} > 8（真的在抖，不是读数问题）")
+        # 门槛要高于量化底噪，否则 200rpm 这种"一个 count 卡在帧边界"的情况
+        # 会被当成抖动（实测 p_std=4.0，正好是 1 个 count）。
+        if p_std > max(8.0, q_floor * 1.6):
+            bad.append(f"{tgt}rpm 真实转速标准差 {p_std:.1f} 明显超过量化底噪 "
+                       f"±{q_floor:.0f}（真的在抖，不是读数问题）")
 
     m.stop()
     note = ("\n" + "\n".join(lines)) if lines else ""

@@ -763,7 +763,47 @@ static void task_1ms(void)
     }
 
     if (g_mode == MODE_HALL) {
-        float rpm = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
+        /* ---- 转速单帧限幅（只给控制环用，遥测仍发原值）----
+         *
+         * 霍尔毛刺被 hall_apply() 判成"跳两格"时，那里只更新 step、
+         * 不更新 s_hall.last_us（故意的，避免把毛刺当边沿）。后果是紧接着的
+         * since 变大，Hall_GetSpeedRpm() 里的缺边沿补偿把 cyc 加大，
+         * 转速读数会出现一次 20%~30% 的凹陷 —— 但 count 不动，位置增量完全正常。
+         *
+         * 2026-12-09 12:40 的 4.2b 就是：rpm 451->393->387->453，
+         * 而同一批 dpos 全程 +9/50ms（=450rpm），转子根本没掉速。
+         * 环路去追这种假信号只会白抖一下。
+         *
+         * 判据：偏离上一拍超过 25% 且持续不到 50ms 的，当毛刺丢掉；
+         * 持续 50ms 以上就认为是真变化（真加速/真堵转），立刻接受。
+         * 真实加减速在 1ms 内的变化只有几个 rpm，25% 的门槛碰不到。 */
+        float rpm_raw = Hall_GetSpeedRpm(MOTOR_POLE_PAIRS);
+        float rpm     = rpm_raw;
+        {
+            static float    s_hold    = 0.0f;
+            static uint32_t s_dev_ms  = 0u;
+            static uint8_t  s_in_dev  = 0u;
+            uint32_t now_ms = HAL_GetTick();
+
+            if (s_hold > 1.0f) {
+                float dev = (rpm_raw - s_hold) / s_hold;
+                if (dev < 0.0f) dev = -dev;
+                if (dev > 0.25f) {
+                    if (!s_in_dev) { s_in_dev = 1u; s_dev_ms = now_ms; }
+                    if ((uint32_t)(now_ms - s_dev_ms) < 50u) {
+                        rpm = s_hold;               /* 50ms 内 -> 当毛刺 */
+                    } else {
+                        s_hold   = rpm_raw;         /* 持续 50ms -> 真变化 */
+                        s_in_dev = 0u;
+                    }
+                } else {
+                    s_hold   = rpm_raw;
+                    s_in_dev = 0u;
+                }
+            } else {
+                s_hold = rpm_raw;
+            }
+        }
 
         /* 换向：六步换相不能瞬间反转，必须先把转速压下来。
          * 压到 SPEED_REV_RPM 以下才切方向，然后按新方向重新通电

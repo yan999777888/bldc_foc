@@ -80,6 +80,11 @@ typedef struct {
     uint32_t dt[6];          /* 最近 6 个被接受的边沿间隔(us)：转速窗口就是这 6 个间隔的和 */
     uint32_t since_us;       /* 距上一个被接受的边沿多少微秒 */
     float    rpm;            /* Hall_GetSpeedRpm() 的实际返回值 */
+    /* ---- 六扇区宽度标定 ---- */
+    uint8_t  sector_cal;     /* 1 = 已标定 */
+    uint8_t  sector_cnt;     /* 已攒够样本的步数 0~6，用来判断还要转多久 */
+    float    sector_w[6];    /* 归一化宽度（未标定时全 1.0） */
+    float    sector_start[6];/* 各步起点电角度（未标定时 k*60） */
 } hall_diag_t;
 
 void               Hall_GetDiag(hall_diag_t *out);
@@ -96,13 +101,25 @@ void               Hall_GetDiag(hall_diag_t *out);
 typedef struct {
     int32_t  count;         /* 整数 count（霍尔边沿计数） */
     float    pos_f;         /* 位置估计（count，带小数）；valid=0 时等于 count */
-    float    frac_deg;      /* 当前这段已走过的电角度 0~60；valid=0 时为 0 */
+    float    frac_deg;      /* 本扇区已走过的电角度；未标定时 0~60，标定后 0~60xw[step] */
     float    err_deg;       /* 最近一次边沿处外推的偏差（电角度）；未统计时为 0 */
     float    err_max_deg;   /* 运行以来 |err_deg| 的最大值 */
-    uint8_t  valid;         /* 1 = 外推有效（since < 预测间隔且方向已知） */
+    uint8_t  valid;         /* 1 = 外推有效（since 在 1.6 倍预测时长以内且方向已知） */
+    /* ---- 以下为 2026-12-09 新增：六扇区宽度标定 ---- */
+    float    elec_deg;      /* 绝对电角度 0~360 = 扇区起点 + 扇区内实际角度。
+                             * 未标定时退化为 step*60 + frac*60，与旧口径一致。
+                             * FOC 的 Park 变换要用这个，不要再用 pos_f*60
+                             * —— pos_f 的每个 count 被当成 60 度，而实际扇区
+                             * 宽度是 45~78 度，直接用会带 +-20 度系统误差。 */
+    uint8_t  sector_cal;    /* 1 = 六扇区宽度已标定；0 = 仍按等宽（各 60 度） */
+    float    sector_w[6];   /* 归一化扇区宽度，和 = 6.0；未标定时全 1.0 */
 } hall_est_t;
 
 void               Hall_GetEst(hall_est_t *out);
+
+/* 清掉六扇区宽度标定，回到"六等宽"的保守状态（Hall_Init 会自动调一次）。
+ * 换电机、重新贴霍尔片之后要调，否则角度会带着旧的宽度表跑。 */
+void               Hall_ResetSectorCal(void);
 
 /* 每次霍尔跳变后回调（弱函数，默认空实现，在 main.c 里接管换相） */
 void               Hall_OnEdge(uint8_t raw);

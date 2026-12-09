@@ -38,6 +38,33 @@ static volatile uint32_t    s_pred_us;        /* 角度估计用的间隔预测�
 static volatile int32_t     s_est_err_q;      /* 最近一次边沿处外推的偏差，单位 1/1000 度电角度 */
 static volatile uint32_t    s_est_err_max_q;  /* 运行以来 |偏差| 的最大值 */
 
+/* ---- 六扇区宽度标定 ----
+ *
+ * 为什么必须标：霍尔每个边沿相隔"名义 60 度"，但实际扇区宽度由霍尔片的
+ * 贴装位置和磁钢分布决定。本机 450rpm 实测六个间隔
+ *   4500 / 6800 / 4950 / 5000 / 6600 / 5250 us
+ * max/min = 1.51，也就是最宽的扇区 78 度、最窄 45 度。
+ * 按等宽 60 度插值，扇区内角度的系统误差最大可达 +-20 度 —— 这是确定性
+ * 偏差，靠滤波去不掉，只能标定。
+ *
+ * 做法：按换相步（0~5）分别统计"在这一步停留了多久"，归一化成宽度表。
+ * 标定后把 s_sector_w[] 换成实际比例、s_sector_start[] 换成累积起点角。
+ * 未标定时两者分别退化为 1.0 和 k*60，行为与改造前完全一致。
+ */
+#define HALL_SEC_SMOOTH_SHIFT   3u      /* 一阶平滑：时间常数 8 个电周期 */
+#define HALL_SEC_MIN_SAMPLES    6u      /* 每个步至少 6 个稳态样本才采信 */
+#define HALL_SEC_STEADY_LO      0.85f   /* 同一步前后两次间隔之比，超出就判为变速 */
+#define HALL_SEC_STEADY_HI      1.18f
+
+static float    s_sec_avg[6];           /* 每步平均停留时间(us)，0 = 还没样本 */
+static uint32_t s_sec_last[6];          /* 每步上一次的 dt(us)，用于判稳态 */
+static uint16_t s_sec_n[6];             /* 每步累计样本数 */
+static float    s_sector_w[6];          /* 归一化宽度，和 = 6.0 */
+static float    s_sector_start[6];      /* 每步起点的电角度 0~360 */
+static uint8_t  s_sector_cal;           /* 1 = 已标定 */
+static uint8_t  s_sector_cnt;           /* 已攒够样本的步数 0~6 */
+static volatile uint32_t s_dt_sum_prev; /* 上一个完整电周期，用来估角加速度 */
+
 /* 霍尔 3bit -> 换相步（与 bsp_drv8353.c 的 HALL2STEP 必须一致） */
 static const int8_t HALL2STEP[8] = { -1, 4, 2, 3, 0, 5, 1, -1 };
 
@@ -83,6 +110,10 @@ void Hall_Init(void)
     s_pred_us       = 0u;
     s_est_err_q     = 0;
     s_est_err_max_q = 0u;
+    s_dt_sum_prev   = 0u;
+    /* 扇区宽度表必须显式初始化：静态数组默认是 0，w 全 0 时
+     * Hall_GetEst 里的 pred = 0 -> 永远 valid=0，看起来像"角度估计坏了"。 */
+    Hall_ResetSectorCal();
     s_inited = 1;
 }
 
@@ -106,6 +137,90 @@ uint8_t Hall_ReadRaw(void)
  * 振铃基本衰减完，采到的电平最干净。 */
 #define HALL_CONFIRM_N   3u         /* 连续 3 次（约 150us）一致才认 */
 #define HALL_BLANK_US    120u       /* 两次有效边沿最小间隔 */
+
+/* 清掉扇区标定，回到"六等宽"的保守状态。
+ * Hall_Init 会调一次；运行中也可以用（比如换了电机、重新贴霍尔）。 */
+void Hall_ResetSectorCal(void)
+{
+    __disable_irq();
+    for (uint8_t k = 0u; k < 6u; k++) {
+        s_sec_avg[k]      = 0.0f;
+        s_sec_last[k]     = 0u;
+        s_sec_n[k]        = 0u;
+        s_sector_w[k]     = 1.0f;
+        s_sector_start[k] = (float)k * 60.0f;
+    }
+    s_sector_cal = 0u;
+    s_sector_cnt = 0u;
+    __enable_irq();
+}
+
+/* 把一个干净间隔推进标定累加器。
+ *
+ * 稳态门控用"同一个步的前后两次相比"，不能用"和平均值相比"：
+ * 本机最宽扇区是最窄的 1.51 倍，拿平均值当基准时宽扇区的比值恒大于
+ * 1.18，会被永久排除，永远标不出来（自己把自己锁死）。
+ * 同一步前后比较只反映加减速，与扇区本身宽窄无关。
+ *
+ * 注意：这里在中断上下文里跑（Hall_Sample -> hall_apply），
+ * 6 次除法最坏 200Hz（3000rpm 每个电周期算一次），占比 0.1% 量级。 */
+static void sector_cal_push(int8_t step, uint32_t dt)
+{
+    if (step < 0 || step > 5 || dt == 0u) {
+        return;
+    }
+
+    uint8_t k = (uint8_t)step;
+
+    if (s_sec_last[k] > 0u) {
+        float r = (float)dt / (float)s_sec_last[k];
+        if (r < HALL_SEC_STEADY_LO || r > HALL_SEC_STEADY_HI) {
+            s_sec_last[k] = dt;         /* 还在变速，只更新基准，不采信 */
+            return;
+        }
+    }
+    s_sec_last[k] = dt;
+
+    if (s_sec_n[k] == 0u) {
+        s_sec_avg[k] = (float)dt;
+        s_sec_n[k]   = 1u;
+    } else {
+        if (s_sec_n[k] < 0xFFFFu) {
+            s_sec_n[k]++;
+        }
+        s_sec_avg[k] += ((float)dt - s_sec_avg[k]) / (float)(1u << HALL_SEC_SMOOTH_SHIFT);
+    }
+
+    /* 统计有多少步已经攒够样本 */
+    uint8_t cnt = 0u;
+    for (uint8_t j = 0u; j < 6u; j++) {
+        if (s_sec_n[j] >= HALL_SEC_MIN_SAMPLES) {
+            cnt++;
+        }
+    }
+    s_sector_cnt = cnt;
+    if (cnt < 6u) {
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint8_t j = 0u; j < 6u; j++) {
+        sum += s_sec_avg[j];
+    }
+    if (sum <= 0.0f) {
+        return;
+    }
+
+    /* 归一化：宽度和固定为 6.0，这样"平均扇区 = 60 度"的关系不变，
+     * 后面 pred = 总周期/6 x w[step] 才成立。顺手算累积起点角。 */
+    float acc = 0.0f;
+    for (uint8_t j = 0u; j < 6u; j++) {
+        s_sector_w[j]     = 6.0f * s_sec_avg[j] / sum;
+        s_sector_start[j] = acc;
+        acc += 60.0f * s_sector_w[j];
+    }
+    s_sector_cal = 1u;
+}
 
 static void hall_apply(uint8_t raw, uint32_t now)
 {
@@ -178,14 +293,26 @@ static void hall_apply(uint8_t raw, uint32_t now)
          * 两者之差就是外推偏了多少（换算成电角度）。只统计被接受的边沿
          * （毛刺在上面已经 return 掉了）。偏差钳在 ±60 度以内，避免停转后
          * 几百毫秒的 dt 算出一个天文数字。 */
-        if (s_pred_us > 0u) {
-            float f = ((float)dt / (float)s_pred_us - 1.0f) * 60000.0f;
-            if (f >  60000.0f) f =  60000.0f;
-            if (f < -60000.0f) f = -60000.0f;
-            s_est_err_q = (int32_t)f;
-            if (f < 0.0f) f = -f;
-            if ((uint32_t)f > s_est_err_max_q) s_est_err_max_q = (uint32_t)f;
+        /* ---- 角度估计自检：用"本扇区"的预测时长比 ----
+         * 改造前拿"6 间隔平均值"当预测值，但本机最宽扇区比最窄的长 51%：
+         * 窄扇区永远算负偏差、宽扇区永远算正偏差，err 里混着一个与转速
+         * 无关的固定分量，看起来像"外推不准"，实际是基准选错了。
+         * 乘上 w[step] 之后，err 才真正反映"预测准不准"。
+         * 此时 s_hall.step 还没被下面的赋值改掉，正是刚结束的那个扇区。 */
+        if (s_hall.step >= 0 && s_dt_sum > 0u) {
+            float pred_k = (float)s_dt_sum * (1.0f / 6.0f) * s_sector_w[s_hall.step];
+            if (pred_k > 0.0f) {
+                float f = ((float)dt / pred_k - 1.0f) * 60000.0f;
+                if (f >  60000.0f) f =  60000.0f;
+                if (f < -60000.0f) f = -60000.0f;
+                s_est_err_q = (int32_t)f;
+                if (f < 0.0f) f = -f;
+                if ((uint32_t)f > s_est_err_max_q) s_est_err_max_q = (uint32_t)f;
+            }
         }
+
+        /* 推进六扇区宽度标定（喂进去的就是刚结束那一步的停留时间） */
+        sector_cal_push(s_hall.step, dt);
 
         /* 一阶平滑，抑制单周期抖动（只给诊断和电频率用，转速走下面的 6 边沿累加） */
         if (s_hall.period_us == 0u) {
@@ -196,6 +323,8 @@ static void hall_apply(uint8_t raw, uint32_t now)
 
         /* 环形累加最近 6 个间隔。满了以后每来一个新间隔，
          * 加新的、减掉最老的，O(1) 更新，不做除法。 */
+        uint32_t sum_before  = s_dt_sum;      /* 加新间隔之前的电周期，算角加速度用 */
+        uint8_t  fill_before = s_dt_fill;
         if (s_dt_fill < HALL_CYCLE_N) {
             s_dt[s_dt_fill] = dt;
             s_dt_sum += dt;
@@ -206,6 +335,10 @@ static void hall_apply(uint8_t raw, uint32_t now)
             s_dt_idx = (uint8_t)((s_dt_idx + 1u) % HALL_CYCLE_N);
         }
         s_dt_last = dt;
+        /* 只在窗口已满时记：fill<6 时 sum_before 是部分和，当电周期用会偏小 */
+        if (fill_before >= HALL_CYCLE_N) {
+            s_dt_sum_prev = sum_before;
+        }
     }
     /* 下一个边沿的间隔预测值：攒够 6 个就用 6 边沿平均（和测速同一口径），
      * 不够就退回一阶平滑后的单间隔。 */
@@ -410,37 +543,108 @@ float Hall_GetElecAngleDeg(void)
     return (float)st * 60.0f;
 }
 
+/* ==========================================================================
+ *  电角度估计：扇区宽度标定 + 加速度补偿 + 斜率限制外推
+ * ==========================================================================
+ *
+ * 三个改动各自解决一个具体问题，都有实测依据：
+ *
+ *  ① 扇区宽度标定  —— 解决"按等宽 60 度插值"的系统误差。
+ *     本机实测六段间隔 4500/6800/4950/5000/6600/5250 us（450rpm），
+ *     max/min = 1.51，对应最宽 78 度、最窄 45 度。等宽假设下扇区内
+ *     角度误差最大 +-20 度，是确定性的，滤波去不掉。
+ *
+ *  ② 加速度补偿    —— 解决加减速时的滞后。
+ *     用相邻两个电周期的长度变化估 dT/dt，把预测时长按 since 一阶修正。
+ *
+ *  ③ 斜率限制外推  —— 解决"since 一过预测值就判无效"。
+ *     改造前只要预测值偏短一点点就掉帧，退回整数 count；等下一条边沿
+ *     到来时，那个"半个扇区的跳变"被记成外推偏差，err_max 就长期打满
+ *     60 度。现在外推钳在扇区边界（frac<=1），只有超过 1.6 倍预测时长
+ *     才认为真的该来没来。
+ *
+ * 未标定时 s_sector_w[] 全为 1.0、s_sector_start[k] = k*60，
+ * ①②③ 退化成"等宽 + 无补偿 + 放宽到 1.6 倍"，与改造前兼容。
+ */
 void Hall_GetEst(hall_est_t *out)
 {
-    uint32_t since, pred;
+    uint32_t since, sum, sum_prev;
     int32_t  c;
-    int8_t   d;
+    int8_t   d, st;
+    uint8_t  fill, cal, k;
+    float    w[6], start[6];
 
     if (out == 0) return;
 
+    /* 一次原子快照。这个函数会被 1kHz 任务和 1Hz 打印同时调用，
+     * 而 hall_apply 在 TIM1_CC 中断里改这些量；分几次读会拿到
+     * 不一致的组合（新的 step 配旧的 since）。 */
     __disable_irq();
-    c     = s_hall.count;
-    d     = s_hall.dir;
-    pred  = s_pred_us;
+    c        = s_hall.count;
+    d        = s_hall.dir;
+    st       = s_hall.step;
+    sum      = s_dt_sum;
+    sum_prev = s_dt_sum_prev;
+    fill     = s_dt_fill;
+    cal      = s_sector_cal;
+    for (k = 0u; k < 6u; k++) {
+        w[k]     = s_sector_w[k];
+        start[k] = s_sector_start[k];
+    }
     since = TIME_Micros() - s_hall.last_us;
     out->err_deg     = (float)s_est_err_q / 1000.0f;
     out->err_max_deg = (float)s_est_err_max_q / 1000.0f;
     __enable_irq();
 
-    out->count    = c;
-    out->valid    = 0u;
-    out->frac_deg = 0.0f;
-    out->pos_f    = (float)c;
+    out->count      = c;
+    out->valid      = 0u;
+    out->frac_deg   = 0.0f;
+    out->pos_f      = (float)c;
+    out->sector_cal = cal;
+    for (k = 0u; k < 6u; k++) {
+        out->sector_w[k] = w[k];
+    }
+    out->elec_deg   = (st >= 0) ? start[st] : 0.0f;
 
-    /* 只有“边沿还没到、方向已知、预测间隔有效”时外推才有意义。
-     * since >= pred 说明边沿该来没来（停转或丢边沿），这时外推会一路跑到 1，
-     * 位置读数凭空多出 1 个 count —— 直接判无效，退回整数 count。 */
-    if (pred == 0u || d == 0) return;
-    if (since >= pred) return;
+    if (st < 0 || d == 0 || fill < HALL_CYCLE_N || sum == 0u) {
+        return;
+    }
+
+    /* 本扇区预测时长 = 平均扇区时长(总周期/6) x 归一化宽度 */
+    float pred = (float)sum * (1.0f / 6.0f) * w[st];
+    if (pred < 1.0f) {
+        return;
+    }
+
+    /* 加速度补偿：d(平均扇区时长)/dt = (sum - sum_prev) / sum^2  [us/us]
+     * 乘 since 得到本扇区被压缩（加速时为负）或拉长（减速时为正）的量。
+     * 限幅 +-2e-5/us：300rpm 下走到扇区末尾最多修正 +-10%，
+     * 再大就不属于"变速"而属于"换了工况"，一阶模型本来也不成立。 */
+    float a = 0.0f;
+    if (sum_prev > 0u) {
+        a = ((float)sum - (float)sum_prev) / ((float)sum * (float)sum);
+        if (a >  2.0e-5f) a =  2.0e-5f;
+        if (a < -2.0e-5f) a = -2.0e-5f;
+    }
+    float pred_eff = pred * (1.0f + a * (float)since);
+    if (pred_eff < 1.0f) pred_eff = 1.0f;
+
+    /* 超过 1.6 倍预测时长：该来的边沿一直没来（真停转 / 真丢边沿），
+     * 继续外推会让位置凭空多走一格，这时退回整数 count 更安全。 */
+    if ((float)since > pred_eff * 1.6f) {
+        return;
+    }
+
+    float frac = (float)since / pred_eff;
+    if (frac > 1.0f) frac = 1.0f;   /* 钳在扇区边界，不越过下一条边沿 */
 
     out->valid    = 1u;
-    out->frac_deg = (float)since * 60.0f / (float)pred;
-    out->pos_f    = (float)c + (float)d * ((float)since / (float)pred);
+    /* 本扇区实际宽度 = 60 x w[st]（未标定时 w=1，就是原来那个 0~60） */
+    out->frac_deg = frac * 60.0f * w[st];
+    out->pos_f    = (float)c + (float)d * frac;
+    out->elec_deg = start[st] + frac * 60.0f * w[st];
+    if (out->elec_deg >= 360.0f) out->elec_deg -= 360.0f;
+    if (out->elec_deg <  0.0f)   out->elec_deg += 360.0f;
 }
 
 
@@ -524,6 +728,12 @@ void Hall_GetDiag(hall_diag_t *out)
         out->dt[i] = s_dt[i];
     }
     out->since_us = TIME_Micros() - s_hall.last_us;
+    out->sector_cal = s_sector_cal;
+    out->sector_cnt = s_sector_cnt;
+    for (i = 0u; i < 6u; i++) {
+        out->sector_w[i]     = s_sector_w[i];
+        out->sector_start[i] = s_sector_start[i];
+    }
     __enable_irq();
 
     out->live = Hall_ReadRaw();

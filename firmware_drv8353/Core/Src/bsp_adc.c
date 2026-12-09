@@ -19,8 +19,10 @@
   *          读数忽大忽小 -- 这种数据不能拿去做电流环。
   *   改造后：ADC1 由 TIM1_CC4 触发，每个 PWM 周期在"周期末"采一次。
   *          本工程 PWM 是边沿对齐、PWM1 模式，CNT > CCR 时下桥导通；
-  *          CC4 设在 ARR-700，此刻下桥已全部打开，三个低边采样电阻
-  *          同时有电流流过，是低边采样的正确时刻。
+  *          CC4 设在 ARR-2500（t=35.11us），此刻下桥已全部打开，三个低边采样电阻
+  *          同时有电流流过，是低边采样的正确时刻。取值推导见 bsp_drv8353.h。
+  *          注意：这里的“周期末”必须留够三相转换的 5.786us 再加中断开销，
+  *          否则 C 相会采到下周期上桥开通的瞬间。
   ******************************************************************************
   */
 
@@ -71,8 +73,17 @@ static float   s_iph_buf[3][ADC_IPH_AVG_N];
 static float   s_iph_sum[3];
 static uint8_t s_iph_idx  = 0u;
 static uint8_t s_iph_fill = 0u;
+/* 上报用慢速滑动平均（ADC_IPH_AVG_SLOW_N 点 = 1.6ms），只给遥测/显示。
+ * 和上面那份 0.4ms 的快通道互不影响：电流环和保护照样用快的。 */
+static float   s_iph_sbuf[3][ADC_IPH_AVG_SLOW_N];
+static float   s_iph_ssum[3];
+static uint8_t s_iph_sidx  = 0u;
+static uint8_t s_iph_sfill = 0u;
 /* 同一次快照的瞬时值，供中断级硬过流（不能吃 0.4ms 的平均延迟） */
 static float   s_iph_raw[3];
+/* 最近一次算出来的共模分量 (a+b+c)/3，单位 A。
+ * 扣共模之前记下来，供诊断。 */
+static float   s_cm_last = 0.0f;
 
 /* 标定结果的统计量。
  *   spread = 标定期间每相原始码的峰峰值（计数）
@@ -86,14 +97,21 @@ static uint8_t  s_cal_rail = 0;      /* 标定期间有多少拍被判为贴轨 */
 #define ADC_VREF_NOMINAL 3.3f
 #define R_SHUNT_OHM     0.002f
 /* ★★★ 改了板上的 GAIN 跳线电阻，必须同步改这里 ★★★
- * 板上现状：R47 = 0 欧接 AGND          ->  5 V/V（量程 +-165A，81mA/LSB）
- * 拆 R47、R43 不装（GAIN 悬空 >500k）  -> 20 V/V（量程 +-41A，20mA/LSB）★推荐
- * 装 R43 = 0 欧接 DVDD                -> 40 V/V（量程 +-20.6A，10mA/LSB）
- * 依据 TI DRV835x 数据手册 Figure 8-25 的四级输入表。
- * 忘记改这里的后果：电流读数会差 4 倍或 8 倍，而且看起来"很合理"。 */
-#define GAIN_PHASE      5.0f
+ *
+ * 2026-12-07：R47 已拆掉，R43 本来就不装 -> GAIN 引脚悬空 -> 20 V/V。
+ *   量程 ±41A，分辨率 20mA/LSB，噪声折合电流降到 5V/V 档的 1/4。
+ *
+ * DRV8353H 的 GAIN 引脚（pin 32）是四级输入，档位由外部电阻决定
+ * （TI DRV835x 数据手册 Figure 8-25）：
+ *   0 欧接 AGND          ->  5 V/V（±165A，81mA/LSB）   <- 拆 R47 之前
+ *   47 欧 ±5% 接 AGND    -> 10 V/V（±82A，40mA/LSB）
+ *   悬空（>500k 到 AGND）-> 20 V/V（±41A，20mA/LSB）   <- 当前
+ *   0 欧接 DVDD（R43）   -> 40 V/V（±20.6A，10mA/LSB）
+ *
+ * 忘记改这里的后果：电流读数会差 2/4/8 倍，而且看起来"很合理"。 */
+#define GAIN_PHASE      20.0f
 #define GAIN_BUS        20.0f
-#define AMP_PER_V_PHASE (1.0f / (R_SHUNT_OHM * GAIN_PHASE))   /* 100 A/V */
+#define AMP_PER_V_PHASE (1.0f / (R_SHUNT_OHM * GAIN_PHASE))   /* 20V/V 档 = 25 A/V */
 #define VBUS_DIV_RATIO  ((124.0f + 4.7f) / 4.7f)    /* ≈27.383 */
 /* 母线电压一点定标系数，默认 1.0。
  * 定标方法：接一个万用表量准的母线（比如 12.4V），读串口打印的 VBUS，
@@ -294,7 +312,10 @@ void ADC_CalibrateOffset(uint16_t n)
 
     uint16_t ra, rb, rc;
     uint32_t sa = 0u, sb = 0u, sc = 0u;
-    uint32_t ssa = 0u, ssb = 0u, ssc = 0u;      /* 平方和，算标准差用 */
+    /* 平方和必须 64 位：N 提到 1024 后 1024 x 4095^2 = 1.7e10，早就超了 uint32 的 4.3e9。
+     * 原来 N=128 时是 2.1e9 刚好没溢，把这个坑掩盖住了。 */
+    uint64_t ssa = 0u, ssb = 0u, ssc = 0u;
+    uint32_t sbus = 0u;                        /* 母线电流零点也一起求平均 */
     uint16_t mn[3] = {0xFFFFu, 0xFFFFu, 0xFFFFu};
     uint16_t mx[3] = {0u, 0u, 0u};
     uint16_t ok_n = 0u;
@@ -316,21 +337,26 @@ void ADC_CalibrateOffset(uint16_t n)
             rb < ADC_CAL_RAIL_LO || rb > ADC_CAL_RAIL_HI ||
             rc < ADC_CAL_RAIL_LO || rc > ADC_CAL_RAIL_HI) {
             rail_n++;
-            HAL_Delay(2);
+            HAL_Delay(1);
             continue;
         }
 
         sa += ra; sb += rb; sc += rc;
-        ssa += (uint32_t)ra * ra; ssb += (uint32_t)rb * rb; ssc += (uint32_t)rc * rc;
+        ssa += (uint64_t)ra * ra; ssb += (uint64_t)rb * rb; ssc += (uint64_t)rc * rc;
+        sbus += s_slow_raw[ADC_SLOW_CBUS];
         if (ra < mn[0]) mn[0] = ra;  if (ra > mx[0]) mx[0] = ra;
         if (rb < mn[1]) mn[1] = rb;  if (rb > mx[1]) mx[1] = rb;
         if (rc < mn[2]) mn[2] = rc;  if (rc > mx[2]) mx[2] = rc;
         ok_n++;
-        HAL_Delay(2);
+        HAL_Delay(1);          /* 1ms = 20 个 PWM 周期，样本之间基本不相关 */
     }
 
     s_cal_rail = (rail_n > 255u) ? 255u : (uint8_t)rail_n;
-    s_off_bus  = raw_to_v(s_slow_raw[ADC_SLOW_CBUS]);
+    /* 母线电流零点原来只取 1 个样本，等于把 ADC2 那一拍的噪声整个当成零点。
+     * 改成和相电流一样在标定循环里求平均。 */
+    if (ok_n > 0u) {
+        s_off_bus = raw_to_v((uint16_t)(sbus / ok_n));
+    }
     s_lpf_init = 0;
     s_cur_last[0] = s_cur_last[1] = s_cur_last[2] = 0.0f;
     /* 零点变了，平均缓冲里存的是旧零点算出来的电流，必须清掉，
@@ -339,6 +365,10 @@ void ADC_CalibrateOffset(uint16_t n)
     s_iph_idx  = 0u;
     s_iph_fill = 0u;
     s_iph_raw[0] = s_iph_raw[1] = s_iph_raw[2] = 0.0f;
+    s_cm_last = 0.0f;
+    s_iph_ssum[0] = s_iph_ssum[1] = s_iph_ssum[2] = 0.0f;
+    s_iph_sidx  = 0u;
+    s_iph_sfill = 0u;
 
     if (ok_n < (uint16_t)(n / ADC_CAL_MIN_VALID) || ok_n == 0u) {
         /* 有效样本不够：保持"未标定"状态。
@@ -358,17 +388,18 @@ void ADC_CalibrateOffset(uint16_t n)
     s_off[2] = raw_to_v(mc);
 
     /* 标准差 σ = sqrt(Σx²/n - mean²)。
-     * 用 float 算完再回存成整数计数，够精度也够省。 */
-    float inv = 1.0f / (float)ok_n;
-    float va = (float)ssa * inv - (float)ma * (float)ma;
-    float vb = (float)ssb * inv - (float)mb * (float)mb;
-    float vc = (float)ssc * inv - (float)mc * (float)mc;
-    if (va < 0.0f) va = 0.0f;
-    if (vb < 0.0f) vb = 0.0f;
-    if (vc < 0.0f) vc = 0.0f;
-    s_cal_sigma[0] = (uint16_t)(sqrtf(va) + 0.5f);
-    s_cal_sigma[1] = (uint16_t)(sqrtf(vb) + 0.5f);
-    s_cal_sigma[2] = (uint16_t)(sqrtf(vc) + 0.5f);
+     * 平方和已经是 64 位（最大 1.7e10），float 只有 24 位有效数字，
+     * 这里必须用 double，否则 Σx²/n - mean² 会因为舍入变成负数或错几个数量级。 */
+    double inv = 1.0 / (double)ok_n;
+    double va = (double)ssa * inv - (double)ma * (double)ma;
+    double vb = (double)ssb * inv - (double)mb * (double)mb;
+    double vc = (double)ssc * inv - (double)mc * (double)mc;
+    if (va < 0.0) va = 0.0;
+    if (vb < 0.0) vb = 0.0;
+    if (vc < 0.0) vc = 0.0;
+    s_cal_sigma[0] = (uint16_t)(sqrt(va) + 0.5);
+    s_cal_sigma[1] = (uint16_t)(sqrt(vb) + 0.5);
+    s_cal_sigma[2] = (uint16_t)(sqrt(vc) + 0.5);
 
     for (uint8_t i = 0; i < 3u; i++) {
         s_cal_spread[i] = (uint16_t)(mx[i] - mn[i]);
@@ -417,7 +448,8 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
 
     /* 三相无中线，和必须≈0。差太多说明读到了半更新的缓冲，沿用上一组。
      * 注意阈值 ADC_SUM_SANITY_A 必须远大于噪声：实测三相之和峰峰值 17.6A，
-     * 阈值给 60A 才不会把正常噪声判成"半更新"。 */
+     * 阈值给 60A 才不会把正常噪声判成"半更新"。
+     * 这一步必须排在下面扣共模之前：扣掉之后 sum 恒为 0，这道检查就废了。 */
     float sum = a + b + c;
     if (sum > ADC_SUM_SANITY_A || sum < -ADC_SUM_SANITY_A) {
         s_iph_raw[0] = s_cur_last[0];
@@ -428,6 +460,24 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
         *ic = s_cur_last[2];
         return 0;
     }
+
+    /* ---- 扣共模 ----
+     * 星形无中线绕组的三相电流之和物理上恒为 0，所以 (a+b+c)/3 只能是测量误差。
+     * 三路 CSA 共用 DRV8353 的同一个 VREF/2，参考漂 1mV 就会让三相同时偏 0.1A
+     * （5V/V 档 10mV/A）。实测 2026-12-05 17:16（354 帧）：
+     *   共模均值 +0.0995A；前后半段 +0.0993 / +0.0997（不漂）；
+     *   与占空比 / 转速 / 时间的相关系数 -0.03 / +0.04 / +0.01（不随工况变）；
+     *   六个霍尔状态下都是 +0.080 ~ +0.117A。
+     * 不扣的后果：101/110 两个状态被判成"极性反"，
+     * 其余四个状态的"悬空相"读数被整体抬高。扣掉之后六个状态的导通相极性全部正确。
+     *
+     * 代价：单相对地短路这类"三相之和真的不为 0"的故障会被这个减法抹掉，
+     * 所以上面那道 |sum|>60A 的检查必须留着（它看到的是扣之前的 sum）。 */
+    float cm = sum * (1.0f / 3.0f);
+    a -= cm;
+    b -= cm;
+    c -= cm;
+    s_cm_last = cm;
 
     s_cur_last[0] = a;
     s_cur_last[1] = b;
@@ -460,7 +510,60 @@ uint8_t ADC_GetPhaseCurrents(float *ia, float *ib, float *ic)
     *ia = s_iph_sum[0] * inv;
     *ib = s_iph_sum[1] * inv;
     *ic = s_iph_sum[2] * inv;
+
+    /* ---- 上报用慢速平均（1.6ms），和上面那份快通道互不影响 ---- */
+    if (s_iph_sfill < ADC_IPH_AVG_SLOW_N) {
+        for (uint8_t k = 0; k < 3u; k++) {
+            s_iph_sbuf[k][s_iph_sfill] = cur[k];
+            s_iph_ssum[k] += cur[k];
+        }
+        s_iph_sfill++;
+    } else {
+        for (uint8_t k = 0; k < 3u; k++) {
+            s_iph_ssum[k] += cur[k] - s_iph_sbuf[k][s_iph_sidx];
+            s_iph_sbuf[k][s_iph_sidx] = cur[k];
+        }
+        s_iph_sidx = (uint8_t)((s_iph_sidx + 1u) % ADC_IPH_AVG_SLOW_N);
+    }
+
     return 1;
+}
+
+/* 上报用相电流：最近 ADC_IPH_AVG_SLOW_N 个 20kHz 样本的滑动平均。
+ * 在主循环里读，环形缓冲由中断写；一次只读 3 个 float，不会读到撕裂值。 */
+void ADC_GetPhaseCurrentsSlow(float *ia, float *ib, float *ic)
+{
+    if (s_iph_sfill == 0u) {
+        *ia = *ib = *ic = 0.0f;
+        return;
+    }
+    float inv = 1.0f / (float)s_iph_sfill;
+    *ia = s_iph_ssum[0] * inv;
+    *ib = s_iph_ssum[1] * inv;
+    *ic = s_iph_ssum[2] * inv;
+}
+
+/* 换相时调用：清空上报用的慢速滑动平均。
+ *
+ * 为什么必须清：32 点 = 1.6ms，而 300rpm 下一个霍尔状态只有 8.33ms，
+ * 也就是约 19% 的上报帧的窗口会跨过换相，把相邻状态的导通电流混进
+ * 本状态的"悬空相"。实测 2026-12-05 17:29（FW 1.9）：
+ *   每组去掉最外侧 20% 的帧之后，悬空相均值
+ *     001 +0.136 -> +0.027    011 -0.047 -> -0.008
+ *     100 +0.062 -> +0.005    101 -0.084 -> -0.015
+ *   残差几乎全部由这条尾巴贡献。清空之后缓冲里只留同一个霍尔状态内的
+ *   样本，上报值不再跨状态。
+ *
+ * 代价：换相后 1.6ms 内上报的帧样本数不足，噪声比满缓冲大（均值仍无偏）。
+ * 上位机按状态分组求均值时这只会抬高标准差，不会引入偏差。
+ *
+ * 只在 20kHz 的 TIM1_CC4 中断里被调用（Hall_Sample -> Hall_OnEdge），
+ * 和写这个缓冲的是同一个中断，不存在抢缓冲的问题。 */
+void ADC_ResetSlowAvg(void)
+{
+    s_iph_ssum[0] = s_iph_ssum[1] = s_iph_ssum[2] = 0.0f;
+    s_iph_sidx  = 0u;
+    s_iph_sfill = 0u;
 }
 
 void ADC_GetPhaseRaw(float *ia, float *ib, float *ic)
@@ -468,6 +571,14 @@ void ADC_GetPhaseRaw(float *ia, float *ib, float *ic)
     *ia = s_iph_raw[0];
     *ib = s_iph_raw[1];
     *ic = s_iph_raw[2];
+}
+
+/* 最近一次 ADC_GetPhaseCurrents() 里扣掉的共模分量 (a+b+c)/3，单位 A。
+ * 正常应该在 0 附近（几十毫安量级）；如果它稳定偏离 0，说明三路 CSA 的
+ * 零点整体漂了 —— 2026-12-05 17:16 实测就是 +0.0995A/相。 */
+float ADC_GetCommonMode(void)
+{
+    return s_cm_last;
 }
 
 void ADC_GetRawCodes(uint16_t *cur, uint16_t *slow)

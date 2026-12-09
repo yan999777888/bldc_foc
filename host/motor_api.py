@@ -388,23 +388,48 @@ class MotorController:
         return states, others
 
     def wait_settle(self, timeout: float = 10.0, quiet: float = 0.5,
-                    rpm_eps: float = 8.0) -> Optional[MotorState]:
-        """等到转速连续 quiet 秒小于 rpm_eps，返回最后一帧；超时返回 None。"""
+                    rpm_eps: float = 8.0,
+                    others: Optional[List[str]] = None,
+                    frames: Optional[List[MotorState]] = None) -> Optional[MotorState]:
+        """等到转速连续 quiet 秒小于 rpm_eps，返回最后一帧；超时返回 None。
+
+        others 不为 None 时，把等待期间收到的非遥测行（$E 事件、固件中文日志）
+        追加进去，用来判断"是不是被保护停了"。
+        frames 不为 None 时，把等待期间收到的每一帧遥测都追加进去：
+        调用方只拿到最后一帧，失败时要回到整段过程才能看出是怎么坏的。
+
+        超时必须返回 None：上一版返回最后一帧，调用方写的"没停稳"分支成了死代码，
+        电机一直没停稳时测试会拿一帧过期状态当结果（6.1 就是这样）。
+        """
         t_end = time.time() + timeout
         calm_since = None
         last = None
+        last_frame_t = None
         while time.time() < t_end:
-            st = self.read_state(timeout=0.1)
-            if st is None:
-                continue
-            last = st
-            if abs(st.rpm) < rpm_eps:
-                calm_since = calm_since or time.time()
-                if time.time() - calm_since >= quiet:
-                    return last
-            else:
-                calm_since = None
-        return last
+            for text in self.poll_lines(0.05):
+                st = parse_state(text)
+                if st is None:
+                    if others is not None:
+                        others.append(text)
+                    continue
+                now_t = time.time()
+                if last_frame_t is not None and now_t - last_frame_t > 0.25:
+                    # 遥测断了一段：固件在 motor_start 里阻塞做标定，约 1.2s。
+                    # 断档前后的「停稳」不能连着算 —— 否则标定前那几帧旧数据
+                    # 会先把 calm_since 点着，标定完第一帧回来就直接返回，
+                    # 拿到的位置还是发指令之前的。6.2 的 [0, 1, 0, 0, ...] 就是这么来的。
+                    calm_since = None
+                last_frame_t = now_t
+                last = st
+                if frames is not None:
+                    frames.append(st)
+                if abs(st.rpm) < rpm_eps:
+                    calm_since = calm_since or time.time()
+                    if time.time() - calm_since >= quiet:
+                        return last
+                else:
+                    calm_since = None
+        return None
 
     def stream(self, seconds: float = 0.0, count: int = 0) -> Iterator[MotorState]:
         """持续产出遥测帧。seconds=0 且 count=0 时一直跑到 Ctrl-C。"""

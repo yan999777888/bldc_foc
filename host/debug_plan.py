@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from motor_api import (COUNTS_PER_REV, MODE_OPEN, MODE_POS, MODE_SPEED,
-                       MODE_TORQUE, MotorController, MotorState)
+                       MODE_TORQUE, MotorController, MotorState, parse_state)
 
 Result = Tuple[bool, str]
 
@@ -120,8 +121,8 @@ PLAN: List[Step] = [
         hint="原始码接近 0：放大器没工作 / 3.3V 参考没建立。"
              "乱跳：IOUT 三根线悬空或接触不良。"
              "nFAULT=低：驱动芯片在报故障，查相线短路、自举电容、供电。"
-             "注意 5V/V 档位下 1 计数 = 81mA，判据 0.8A 只有 10 个计数，"
-             "噪声稍大就会误判失败——所以原始码判据才是主判据。",
+             "注意 20V/V 档位下 1 计数 = 20mA，判据 0.8A 有 40 个计数，"
+             "余量是 5V/V 档的 4 倍——所以原始码判据仍然是主判据。",
         auto="t_iphase_zero",
         safety="会短暂使能驱动器但栅极全关，电机不会通电；仍建议首次做时架空电机。",
     ),
@@ -176,12 +177,18 @@ PLAN: List[Step] = [
         purpose="六步换相任何时刻只有两相导通、第三相悬空，电流读数必须满足这个形态。",
         how="点『执行』（先进速度模式跑稳，再 50Hz 采 2 秒）。",
         expect="≥80% 的霍尔状态满足：该状态下导通两相一正一负、"
-               "悬空相（按固件换相表确定是谁）均值接近 0。",
-        hint="判据按霍尔状态分组求均值，不逐帧判：本板 5V/V 档 8 点平均后"
-             "噪声 σ≈1.77A，比 300rpm 下的信号 1.31A 还大，逐帧判据在 SNR<1 时"
-             "物理上不可能稳定通过。分组后每状态 ~20 帧，噪声降到约 0.4A。"
+               "悬空相（按固件换相表确定是谁）均值接近 0。"
+               "（80% 向上取整：6 个状态要 5 个过）",
+        hint="判据按霍尔状态分组求均值，不逐帧判：本板 20V/V 档 8 点平均后"
+             "噪声 σ 估计≈0.44A（按 5V/V 档实测 1.77A 的 1/4 估，待实测校准），"
+             "已低于 300rpm 下的信号 1.31A；分组后每状态 ~20 帧，噪声再降约 4 倍。"
              "导通相不反相 -> IOUT 三根线接错相序；"
              "导通相正常但悬空相不接近 0 -> 采样点落在上桥导通段。"
+             "行尾出现 [导通幅值≈0] 表示该状态导通相均值和 0 分不开（只提示，不参与判定）；"
+             "原始帧存到 host/logs/3.2_raw_*.csv，失败时回看是哪个状态、哪一相不对。"
+             "转速可用环境变量 BLDC_32_RPM 覆盖（默认 300）：换 150 / 450 各跑一次，"
+             "悬空相的异常随占空比明显变化 = 采样窗跨过了 PWM 周期边界；"
+             "基本不变 = 换相表与霍尔的对应关系。"
              "这是电流环的地基，不通过不要往下做。",
         auto="t_current_shape", spins=True,
         safety="电机会以 300rpm 空载运行。",
@@ -373,6 +380,95 @@ def _has_stop_event(others: List[str]) -> bool:
     return any(o.startswith("$E,9,") for o in others)
 
 
+def _startup_wait(m: MotorController, seconds: float,
+                  frames: Optional[List[MotorState]] = None) -> List[str]:
+    """起转等待期间轮询串口，把固件打印的非遥测行全部留下。
+
+    为什么不能用 time.sleep()：motor_start() 里要等 20ms + 100ms + 1024 次标定
+    （每次 HAL_Delay(1)）约 1.2 秒，这期间固件会打印 [标定] / [保护] / [运行] /
+    [启动失败] / [停机]。这些是"电机没反应"的唯一答案。
+    而 collect() 开头会 flush_input()，sleep 完再采就把它们全丢了。
+
+    2026-12-07 13:41 那次 4.2：150 段 0/40 帧在跑，报告只说"先看 3.1"，
+    而 3.1 / 4.1 / 3.2 用的都是同一个 sleep + collect —— host/logs 里
+    一条 [启动失败] 都没有，等于把唯一的证据扔了。
+    """
+    lines: List[str] = []
+    t_end = time.time() + seconds
+    while time.time() < t_end:
+        for text in m.poll_lines(0.05):
+            if frames is not None:
+                st = parse_state(text)
+                if st is not None:
+                    frames.append(st)
+                    continue
+            if not text.startswith("$T,"):
+                lines.append(text)
+    return lines
+
+
+def _fw_note(lines: List[str], tag: str = "", limit: int = 10) -> str:
+    """把固件打印拼成一行附在结论后面；一条都没有也要写明，否则等于没查。"""
+    fw = [x for x in lines if not x.startswith("$T,")]
+    head = (tag + "固件打印") if tag else "固件打印"
+    if not fw:
+        return "\n" + head + "：（起转期间没有收到任何非遥测行）"
+    return "\n" + head + "：" + " | ".join(fw[:limit])
+
+
+def _diag_note(lines: List[str], tag: str = "", limit: int = 12) -> str:
+    """把固件诊断行（[到位锁存] / [角度估计] / [FOC预研]）单独摘出来。
+
+    _fw_note 只留前 10 行，而 6.1/6.2 开头全是标定打印，诊断行会被挤掉。
+    这两行 FW 2.6 起才有，1Hz 打印；一条都没有也要写明，否则等于没查。
+    """
+    diag = [x for x in lines
+            if x.startswith("[到位锁存]") or x.startswith("[角度估计]")
+            or x.startswith("[FOC预研]")]
+    head = (tag + "固件诊断") if tag else "固件诊断"
+    if not diag:
+        return "\n" + head + "：（期间没有收到 [到位锁存] / [角度估计] / [FOC预研] 行）"
+    return "\n" + head + "：" + " | ".join(diag[-limit:])
+
+
+def _drain_diag(m: MotorController, others: List[str], seconds: float = 1.3) -> None:
+    """停稳后再多收几秒。
+
+    [到位锁存] 是 1Hz 打印的，而 wait_settle 停稳 0.4s 就返回，很可能一条都
+    收不到；而且 m.stop() 之后 g_mode 变成 MODE_STOP，位置模式不再打印这两行。
+    所以必须在停机之前多等一个完整的 1Hz 周期。
+    """
+    t_end = time.time() + seconds
+    while time.time() < t_end:
+        for line in m.poll_lines(0.05):
+            if parse_state(line) is None:     # 和 wait_settle 一致：others 只放非遥测行
+                others.append(line)
+
+
+def _dump_frames(tag: str, states: List[MotorState]) -> Optional[str]:
+    """把采集到的原始遥测帧落盘成 CSV，返回路径；写不了就返回 None。
+
+    判据只看聚合结果，失败时要回到原始帧才能定位"是哪个状态、哪一相不对"。
+    放在 host/logs/（已在 .gitignore 里），不进版本库。
+    """
+    if not states:
+        return None
+    try:
+        base = os.path.dirname(os.path.abspath(__file__))
+        logs = os.path.join(base, "logs")
+        os.makedirs(logs, exist_ok=True)
+        path = os.path.join(logs, f"{tag}_raw_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("ms,mode,pos,rpm,hall,ia,ib,ic,ipeak,duty,flags\n")
+            for s in states:
+                f.write(f"{s.ms},{s.mode},{s.pos},{s.rpm:.1f},{s.hall},"
+                        f"{s.ia:.3f},{s.ib:.3f},{s.ic:.3f},{s.ipeak:.3f},"
+                        f"{s.duty:.3f},{s.flags}\n")
+        return path
+    except Exception:                   # noqa: BLE001
+        return None
+
+
 # ============================================================================
 #                              自动测试
 # ============================================================================
@@ -445,8 +541,8 @@ def t_iphase_zero(m: MotorController) -> Result:
     为什么不能直接用遥测里的相电流判：
       1) 停机态（EN=0）时放大器输出被拉到 0V，原始码本来就接近 0，
          那种数据不能用来判断零点 —— 之前几轮 D 诊断全是在停机态发的，白跑。
-      2) 板上 R47=0Ω → 5V/V → 81mA/LSB，0.8A 只有 10 个计数，
-         噪声稍大就误判失败，而真故障（比如零点偏 100 计数）反而不一定触发。
+      2) 板上 R47 已拆、R43 不装 → GAIN 悬空 → 20V/V → 20mA/LSB，
+         0.8A 有 40 个计数，余量是 5V/V 档的 4 倍。
     所以主判据改成原始码对应的电压：使能后应在 VREF/2 ≈ 1.65V 附近。
     """
     m.stop()
@@ -521,7 +617,7 @@ def t_iphase_zero(m: MotorController) -> Result:
     # 噪声单独报，不当作故障拦掉 —— 本板实测 σ≈50 计数是正常水平。
     # 但噪声会直接决定电流环能不能用，所以要打出来让人看见。
     sigma_max = max(sg for (_, _, sg, _) in means)
-    sigma_amp = sigma_max * vdda / 4095.0 * 100.0     # 5V/V 档 100 A/V
+    sigma_amp = sigma_max * vdda / 4095.0 * 25.0      # 20V/V 档 25 A/V
     spread = max(sp for (_, _, _, sp) in means)
     if sigma_max > 150:
         return False, (f"使能后三相噪声过大（σ 最大 {sigma_max:.0f} 计数 ≈ {sigma_amp:.1f}A）："
@@ -529,8 +625,8 @@ def t_iphase_zero(m: MotorController) -> Result:
 
     noise_note = ""
     if sigma_amp > 2.0:
-        noise_note = (f" 注意：噪声 σ≈{sigma_amp:.1f}A 偏大（5V/V 档 81mA/LSB），"
-                      "拆 R47 换 20V/V 档可降到约 1/4。")
+        noise_note = (f" 注意：噪声 σ≈{sigma_amp:.1f}A 偏大（20V/V 档 20mA/LSB），"
+                      "换档后 σ 计数若没保持不变，说明噪声不只来自 ADC，先查 IOUT 接线。")
 
     # ---- 第三段：正常进力矩模式，看标定后的读数 ----
     m.set_torque(0)
@@ -554,7 +650,7 @@ def t_iphase_zero(m: MotorController) -> Result:
         return False, (f"零点均值正常（{vtxt}），但 Q0 下三相最大 |I| = {pk:.2f}A，"
                        f"超过按噪声定的判据 {limit:.2f}A"
                        f"（噪声 σ={sigma_amp:.1f}A，8 点平均后 {sigma_filt:.2f}A）。"
-                       f"拆 R47 上 20V/V 档可把噪声降到约 1/4。")
+                       f"先跑 1.4 确认 20V/V 档的真实 σ 计数。")
     return True, (f"使能后零点均值 {vtxt}（在 1.40~1.90V 内），"
                   f"噪声 σ={sigma_max:.0f} 计数≈{sigma_amp:.1f}A（8 点平均后 {sigma_filt:.2f}A）、"
                   f"峰峰值 {spread} 计数，Q0 下三相最大 |I| = {pk:.2f}A（判据 {limit:.2f}A）。"
@@ -654,14 +750,35 @@ HALL_FLO = {
 }
 
 
+# 3.2 的转速可以用环境变量 BLDC_32_RPM 覆盖（默认 300）。
+# 用途：区分两种失败机制。采样窗跨过 PWM 周期边界时，异常会随占空比明显变化；
+# 换相表与霍尔的对应关系不对时，异常基本不随转速变化。
+try:
+    CURRENT_SHAPE_RPM = float(os.environ.get("BLDC_32_RPM", "300") or 300)
+except ValueError:
+    CURRENT_SHAPE_RPM = 300.0     # 环境变量写错时不要让 GUI 在 import 阶段崩掉
+
+# 3.2 的采集时长（秒）。默认 6 秒：300rpm 下每个霍尔状态约 150 帧，
+# 均值标准误从 2 秒时的约 0.19A 降到约 0.11A，信号才和噪声分得开。
+try:
+    CURRENT_SHAPE_SEC = float(os.environ.get("BLDC_32_SEC", "6") or 6)
+except ValueError:
+    CURRENT_SHAPE_SEC = 6.0
+
+
 def t_current_shape(m: MotorController) -> Result:
-    m.set_speed(300)
-    time.sleep(3.5)
+    m.set_speed(CURRENT_SHAPE_RPM)
+    pre = _startup_wait(m, 3.5)
     m.set_rate(50)
-    states, _ = m.collect(2.0)
+    states, others = m.collect(CURRENT_SHAPE_SEC)
     m.stop()
+    # 采集期间如果被保护停了，把固件打印的停机现场带上，否则只能看到"帧不够"。
+    stop_lines = [o for o in others if o.startswith("$E,9,") or o.startswith("[停机]")]
+    stop_note = ("\n采集期间固件停机：" + " | ".join(stop_lines[:4])) if stop_lines else ""
+
     if len(states) < 20:
-        return False, f"50Hz 下 2 秒只收到 {len(states)} 帧，先解决通信。"
+        return False, (f"50Hz 下 {CURRENT_SHAPE_SEC:.0f} 秒只收到 {len(states)} 帧，"
+                        "先解决通信。" + stop_note)
 
     # 先确认采到的确实是"在跑"的帧。
     # 上一版没有这一步，采到的是停机帧（ia/ib/ic 全 0），判据直接 0% 通过率，
@@ -671,7 +788,8 @@ def t_current_shape(m: MotorController) -> Result:
         modes = sorted({s.mode for s in states})
         return False, (f"采到 {len(states)} 帧里只有 {len(running)} 帧在运行"
                        f"（mode={modes}）。电机没转起来或已停机，"
-                       "这不是波形问题 -- 先看 3.1 / 4.1。")
+                       "这不是波形问题 -- 原因看下面固件打印里的 [启动失败] / [停机] 行。"
+                       + stop_note + _fw_note(pre + others))
 
     # ---------------------------------------------------------------
     # 为什么不再逐帧判：
@@ -679,7 +797,7 @@ def t_current_shape(m: MotorController) -> Result:
     #   拆开看是两件事叠在一起：
     #     1) 绝对门槛 2.0A 定高了。300rpm/17% 占空比下导通相本来就只有
     #        1.3A 左右，第一关就直接判死，跟悬空相、采样点、接线都无关。
-    #     2) 5V/V 档 8 点滑动平均后噪声 σ≈1.77A，比信号 1.31A 还大。
+    #     2) 5V/V 档 8 点滑动平均后噪声 σ≈1.77A，比信号 1.31A 还大（20V/V 档应降到约 1/4）。
     #        逐帧要求"悬空相明显小于导通相"在 SNR<1 时物理上不可能稳定成立。
     #   所以改成按霍尔状态分组的聚合判据：同状态 ~23 帧求均值，
     #   噪声按 1/sqrt(N) 衰减到约 0.37A，信号 1.31A 就能干净分离。
@@ -696,64 +814,108 @@ def t_current_shape(m: MotorController) -> Result:
 
     if len(groups) < 3:
         return False, (f"{len(running)} 帧只覆盖 {len(groups)} 个霍尔状态"
-                       f"（{sorted(groups)}）。霍尔没在换，或者 300rpm 下"
-                       "2 秒内转过的状态太少 -- 先看 2.1 / 3.1。")
+                       f"（{sorted(groups)}）。霍尔没在换，或者 {CURRENT_SHAPE_RPM:.0f}rpm 下"
+                       f"{CURRENT_SHAPE_SEC:.0f} 秒内转过的状态太少 -- 先看 2.1 / 3.1。")
 
     rows = []
     n_ok = 0
+    n_judged = 0
+    noise_floor = []
     for h in sorted(groups):
         g = groups[h]
         if len(g) < 4:
             rows.append(f"  霍尔{h:03b} 仅 {len(g)} 帧，样本太少，跳过")
             continue
 
-        # 该状态下的三相均值 / 标准差
+        # 该状态下的三相均值 / 标准差 / 均值标准误（SE = σ / sqrt(n)）
         mean = {p: _stats([getattr(s, f"i{p.lower()}") for s in g])[0]
                 for p in "ABC"}
         std = {p: _stats([getattr(s, f"i{p.lower()}") for s in g])[1]
                for p in "ABC"}
+        se = {p: std[p] / math.sqrt(len(g)) for p in "ABC"}
 
         flo = HALL_FLO[h]
         cond = [p for p in "ABC" if p != flo]
-
-        # 导通相：按固件表应该是一正一负、幅值接近。取幅值大的一相做基准，
-        # 另一相的符号必须相反（否则相序/极性接反了）。
         c0, c1 = cond
+
+        # ---- 显著性：先问"这个均值和 0 分得开吗"，分不开就不许下结论 ----
+        #
+        # 上一版直接拿均值判"一正一负"。可是 5V/V 档 8 点滑动平均后噪声 σ≈1A（20V/V 档约 0.25A），
+        # 信号只有 0.4A 时，两个均值都落在 ±2×SE 之内，符号完全由噪声决定。
+        # 实测后果：同一版固件 2026-12-05 22:07 与 16:16 两次真机，
+        # 逐状态结论（OK / 极性反 / 幅值≈0）互相矛盾 —— 不是硬件变了，是判据在判噪声。
         amp = max(abs(mean[c0]), abs(mean[c1]))
+        se_c = max(se[c0], se[c1])
+        conclusive = amp > 2.0 * se_c          # 导通电流和 0 分得开
         opp = (mean[c0] * mean[c1]) < 0.0
 
-        # 悬空相的判据用"聚合后是否显著小于导通相"：
-        #   阈值取 0.5×导通相幅值，同时要求悬空相均值绝对值
-        #   不超过自身标准差（噪声基准）的 2 倍 —— 也就是"和 0 无法区分"。
         flo_amp = abs(mean[flo])
-        flo_ok = flo_amp < 0.5 * amp and flo_amp < 2.0 * std[flo]
-        row_ok = flo_ok and opp
-        if row_ok:
-            n_ok += 1
+        flo_sig = flo_amp > 2.0 * se[flo]      # 悬空相和 0 分得开（分得开 = 有问题）
+        flo_ok = flo_amp < 0.5 * amp and not flo_sig
 
+        if not conclusive:
+            tag = f"分不开（导通幅值 {amp:.2f}A < 2×SE={2.0 * se_c:.2f}A），不计入判定"
+        elif not opp:
+            tag = "极性反"
+        elif not flo_ok:
+            tag = "悬空相不接近0"
+        else:
+            tag = "OK"
+
+        if conclusive:
+            n_judged += 1
+            if opp and flo_ok:
+                n_ok += 1
+
+        noise_floor.append(max(std.values()))
         rows.append(
-            f"  霍尔{h:03b} n={len(g):>2d} 导通 {c0}={mean[c0]:+.2f} {c1}={mean[c1]:+.2f}"
-            f" 悬空{flo}={mean[flo]:+.2f}(σ{std[flo]:.2f})"
-            f" {'OK' if row_ok else ('极性反' if not opp else '悬空相不接近0')}"
+            f"  霍尔{h:03b} n={len(g):>2d} 导通 {c0}={mean[c0]:+.2f}±{se[c0]:.2f}"
+            f" {c1}={mean[c1]:+.2f}±{se[c1]:.2f}"
+            f" 悬空{flo}={mean[flo]:+.2f}±{se[flo]:.2f} {tag}"
         )
 
-    judged = len([r for r in rows if "跳过" not in r])
-    if judged == 0:
-        return False, "每个霍尔状态的帧数都不足 4，无法做聚合判据。"
-
-    ok = n_ok >= max(3, int(judged * 0.8))
+    judged = n_judged
     duty = _stats([s.duty for s in running])[0]
     rpm = _stats([s.rpm for s in running])[0]
     amp_all = _stats([s.ipeak for s in running])[0]
+    noise = _stats(noise_floor)[0] if noise_floor else 0.0
+    n_inconc = len([r for r in rows if "分不开" in r])
+    dump = _dump_frames("3.2", states)
+    dump_note = f"\n原始帧已存：{dump}" if dump else ""
 
-    head = (f"{judged} 个霍尔状态中 {n_ok} 个满足『导通两相一正一负、"
-            f"悬空相接近 0』（判据 ≥80%）。"
-            f"逐帧 ipeak 均值 {amp_all:.2f}A、占空比 {duty * 100:.0f}%、{rpm:.0f}rpm。")
+    # 噪声底 = 每个霍尔状态里三相中最大的那个标准差的平均值。
+    # 它只反映"这块板子 + 这个增益档"的测量噪声，和信号大小无关，
+    # 每次跑都报出来，改固件前后对比就靠它。
+    if judged < 4:
+        return False, (
+            f"6 个霍尔状态里只有 {judged} 个的导通电流能和 0 分开（|均值| > 2×标准误）。"
+            f"噪声底 σ≈{noise:.2f}A，导通电流太小，判据给不出结论 —— "
+            f"这既不是『通过』也不是『接错线』，是信噪比不够。"
+            f"逐帧 ipeak 均值 {amp_all:.2f}A、占空比 {duty * 100:.0f}%、"
+            f"目标 {CURRENT_SHAPE_RPM:.0f}rpm（实测 {rpm:.0f}rpm）。"
+            + stop_note + dump_note + "\n" + "\n".join(rows) +
+            "\n  先压噪声：把采样点挪到下桥导通段中段；"
+            "\n  或加大信号：带负载跑，或把环境变量 BLDC_32_SEC 调大让每个状态攒更多帧。")
+
+    # 80% 必须向上取整：6 个状态要 5 个过。
+    # 上一版写 int(judged * 0.8)，6 个状态时 int(4.8)=4，等于 67% 就判过，
+    # 和步骤文案写的"≥80%"不一致 —— 2026-12-04 21:20 那次 4/6 就是这么"通过"的。
+    need = max(3, math.ceil(judged * 0.8))
+    ok = n_ok >= need
+
+    head = (f"{judged} 个可判定的霍尔状态中 {n_ok} 个满足『导通两相一正一负、"
+            f"悬空相接近 0』（判据 ≥80%，即至少 {need} 个）；"
+            f"另有 {n_inconc} 个状态导通电流与 0 分不开，不计入判定。"
+            f"噪声底 σ≈{noise:.2f}A，逐帧 ipeak 均值 {amp_all:.2f}A、"
+            f"占空比 {duty * 100:.0f}%、目标 {CURRENT_SHAPE_RPM:.0f}rpm"
+            f"（实测 {rpm:.0f}rpm）。")
+    head += stop_note + dump_note
     if ok:
         return True, head + "\n" + "\n".join(rows)
     return False, (head + "\n" + "\n".join(rows) +
-                   "\n  导通相不反相 -> IOUT 接线错相序；"
-                   "悬空相不接近 0 但导通相正常 -> 采样点落在上桥导通段。")
+                   "\n  导通相显著但同号 -> IOUT 接线错相序；"
+                   "导通相正常反相、悬空相也显著非零 -> 采样点落在上桥导通段；"
+                   "多数状态分不开 -> 信噪比不够，先压噪声或加大信号。")
 
 
 def t_bus_consistency(m: MotorController) -> Result:
@@ -777,75 +939,119 @@ def t_bus_consistency(m: MotorController) -> Result:
 
 def t_speed_steady(m: MotorController) -> Result:
     m.set_speed(300)
-    time.sleep(4.0)
+    pre_frames: List[MotorState] = []
+    pre = _startup_wait(m, 4.0, frames=pre_frames)
     states, others = m.collect(3.0)
     m.stop()
+    dump = _dump_frames("4.1", states)
+    dump_pre = _dump_frames("4.1s", pre_frames)
+    note = f"\n原始帧已存：{dump}" if dump else ""
+    note += f"\n起转段原始帧已存：{dump_pre}" if dump_pre else ""
+    note += _fw_note(pre + others)
+    note += _diag_note(pre + others)
     if len(states) < 15:
-        return False, "采样帧数不足。"
+        return False, "采样帧数不足。" + note
     # 4.1 上一版既不看停机事件、也不筛运行帧：电机一被保护停掉，
     # 采到的就全是 mode=0 / rpm=0 的帧，统计出来是"平均 0.0、标准差 0.0、
     # 范围 0~0"，看起来像"测速坏了"，实际是采集窗口落在停机之后。
     if _has_stop_event(others):
         return False, ("采集期间固件报了保护停机（$E,9），采到的帧已不是稳态转速。"
-                       "先看串口里的 [停机] 现场日志，这不是速度环精度问题。")
+                       "先看串口里的 [停机] 现场日志，这不是速度环精度问题。" + note)
     running = [s for s in states if s.mode != 0]
     if len(running) < 15:
         modes = sorted({s.mode for s in states})
         return False, (f"采到 {len(states)} 帧里只有 {len(running)} 帧在运行"
                        f"（mode={modes}）。电机没转起来或已停机，"
-                       "这不是速度环精度问题 -- 先看 3.1 / 4.4。")
+                       "这不是速度环精度问题 -- 原因看上面固件打印里的 [启动失败] / [停机] 行。" + note)
     mean, std, lo, hi = _stats([s.rpm for s in running])
     ok = abs(mean - 300.0) <= 30.0 and std <= 25.0
     return ok, (f"目标 300rpm：平均 {mean:.1f}，标准差 {std:.1f}，范围 {lo:.0f}~{hi:.0f}。"
-                "判据 |误差|≤30 且 标准差≤25。")
+                "判据 |误差|≤30 且 标准差≤25。" + note)
 
 
 def t_speed_track(m: MotorController) -> Result:
     m.set_speed(150)
-    time.sleep(3.5)
+    pre1_frames: List[MotorState] = []
+    pre1 = _startup_wait(m, 3.5, frames=pre1_frames)
+    m.set_rate(20)          # 不设的话沿用上一项留下的频率，帧数会随测试顺序变
     s1, o1 = m.collect(2.0)
     m.set_speed(450)
-    time.sleep(4.0)
+    pre2_frames: List[MotorState] = []
+    pre2 = _startup_wait(m, 4.0, frames=pre2_frames)
     s2, o2 = m.collect(2.0)
     m.stop()
+    d1 = _dump_frames("4.2a", s1)
+    d2 = _dump_frames("4.2b", s2)
+    d1p = _dump_frames("4.2as", pre1_frames)
+    d2p = _dump_frames("4.2bs", pre2_frames)
+    note = "".join(f"\n原始帧已存：{x}" for x in (d1, d2) if x)
+    note += "".join(f"\n起转段原始帧已存：{x}" for x in (d1p, d2p) if x)
+    note += _fw_note(pre1 + o1, "150 段") + _fw_note(pre2 + o2, "450 段")
+    note += _diag_note(pre1 + o1, "150 段") + _diag_note(pre2 + o2, "450 段")
     if len(s1) < 10 or len(s2) < 10:
-        return False, "采样帧数不足。"
+        return False, "采样帧数不足。" + note
     if _has_stop_event(o1) or _has_stop_event(o2):
-        return False, "调速过程中固件报了保护停机（$E,9），先看 [停机] 现场日志。"
+        return False, "调速过程中固件报了保护停机（$E,9），先看 [停机] 现场日志。" + note
     r1 = [s for s in s1 if s.mode != 0]
     r2 = [s for s in s2 if s.mode != 0]
     if len(r1) < 10 or len(r2) < 10:
         return False, (f"运行帧不足：150 段 {len(r1)}/{len(s1)}，450 段 {len(r2)}/{len(s2)}。"
-                       "电机没转起来或已停机，先看 3.1。")
-    a = _stats([s.rpm for s in r1])[0]
-    b = _stats([s.rpm for s in r2])[0]
+                       "电机没转起来或已停机。mode=0 说明 motor_start() 提前返回"
+                       "（main.c 里七条 [启动失败] 之一）或被 1ms 保护停了 —— "
+                       "原因看上面固件打印，不是速度环精度问题。" + note)
+    a, sa, la, ha = _stats([s.rpm for s in r1])
+    b, sb, lb, hb = _stats([s.rpm for s in r2])
     ok = abs(a - 150.0) <= 20.0 and abs(b - 450.0) <= 50.0
-    return ok, f"150rpm 段实测 {a:.0f}（判据 ±20），450rpm 段实测 {b:.0f}（判据 ±50）。"
+    return ok, (f"150rpm 段实测 {a:.0f}（标准差 {sa:.1f}，范围 {la:.0f}~{ha:.0f}，判据 ±20），"
+                f"450rpm 段实测 {b:.0f}（标准差 {sb:.1f}，范围 {lb:.0f}~{hb:.0f}，判据 ±50）。"
+                + note)
 
 
 def t_speed_reverse(m: MotorController) -> Result:
     m.zero()
     time.sleep(0.6)
     m.set_speed(-300)                    # V-300：速度模式反转
-    time.sleep(4.0)
+    # 起转这 4 秒里固件会打印 [标定] / [启动失败] / [停机] —— 正是"为什么没转起来"的答案。
+    # 不能只 sleep：collect() 开头会 flush_input()，会把等待期间的行全丢掉。
+    pre_lines: List[str] = []
+    t_end = time.time() + 4.0
+    while time.time() < t_end:
+        for text in m.poll_lines(0.05):
+            if not text.startswith("$T,"):
+                pre_lines.append(text)
     m.set_rate(20)
     states, others = m.collect(2.0)
     m.stop()
+    dump = _dump_frames("4.4", states)
+    note = f"\n原始帧已存：{dump}" if dump else ""
+    fw = [x for x in (pre_lines + others) if not x.startswith("$T,")]
+    if fw:
+        note += "\n固件打印：" + " | ".join(fw[:8])
+    if states and all(s.mode == 0 for s in states):
+        note += f"\n采集期间 mode 全为 0（{len(states)} 帧）：电机没启动，不是反转方向问题。"
     if len(states) < 10:
-        return False, "采样帧数不足。"
+        return False, "采样帧数不足。" + note
     if _has_stop_event(others):
-        return False, "反转运行触发保护停机（看固件日志是过流还是换向超时）。"
+        return False, "反转运行触发保护停机（看固件日志是过流还是换向超时）。" + note
     mean, _std, _lo, _hi = _stats([s.rpm for s in _tail(states, 500)])
     dp = states[-1].pos - states[0].pos
+    span = (states[-1].ms - states[0].ms) / 1000.0
     ok = abs(mean - 300.0) <= 40.0 and dp < 0
-    return ok, (f"V-300 实测 {mean:.0f}rpm（判据 300±40），位置变化 {dp:+d} count（应减少）。"
-                "遥测里的 rpm 是大小不带符号，方向只能靠位置变化判断。")
+    return ok, (f"V-300 实测 {mean:.0f}rpm（判据 300±40），"
+                f"{span:.1f} 秒内位置变化 {dp:+d} count（应减少）。"
+                "遥测里的 rpm 是大小不带符号，方向只能靠位置变化判断。"
+                + (" 位置在增加 = 电机其实是正转，方向没有切过来。" if dp > 0 else "")
+                + note)
 
 
 # 遥测里的相电流是 8 点滑动平均后的值。
 # 实测本板 5V/V 档噪声 σ≈5A -> 平均后≈1.77A；50ms 峰值保持取 3000 个样本的最大值，
 # 纯噪声期望峰值约 7A。所以 5.1 的判据不能硬编码 0.8A（那是瞬时值时代定的）。
-NOISE_SIGMA_RAW_A = 5.0
+#
+# 2026-12-07：R47 已拆，板上增益 5V/V -> 20V/V，量程 ±165A -> ±41A，1 计数 81mA -> 20mA。
+# 噪声折合电流按 1/4 估：5.0 -> 1.25。**这是估计值，不是实测** —— 换档后第一次跑 1.4，
+# 看固件打印的「噪声折合相电流 σ=...」，拿它校准这里。
+NOISE_SIGMA_RAW_A = 1.25
 IPH_AVG_N = 8
 NOISE_SIGMA_FILT_A = NOISE_SIGMA_RAW_A / (IPH_AVG_N ** 0.5)
 NOISE_PEAK_A = NOISE_SIGMA_FILT_A * (2.0 * 3.0) ** 0.5 * 1.6   # 3000 样本期望峰值，留余量
@@ -865,7 +1071,7 @@ def t_torque_zero(m: MotorController) -> Result:
     tail = ("" if ok else
             f" 超出部分是噪声：σ_raw={NOISE_SIGMA_RAW_A:.1f}A，8 点平均后 "
             f"{NOISE_SIGMA_FILT_A:.2f}A，3000 样本期望峰值≈{NOISE_PEAK_A:.1f}A。"
-            "拆 R47 上 20V/V 档可把噪声降到 1/4。")
+            "若实际噪声远大于这个估计，说明换档后 σ 计数没保持不变，先查 1.4 的 σ 计数。")
     return ok, f"目标 0A 时三相最大 |I| = {pk:.2f}A。判据 ≤{limit:.2f}A。{tail}"
 
 
@@ -896,8 +1102,8 @@ def t_torque_step(m: MotorController) -> Result:
               + "。判据：稳态 2.4~3.9A 且标准差 ≤0.6。")
     if not ok and std > 0.6:
         detail += (f" 失败主因是噪声不是 PID：反馈噪声 σ≈{NOISE_SIGMA_FILT_A:.2f}A"
-                   f"（5V/V 档，8 点平均后），3A 目标被噪声淹没，"
-                   f"调 Kp/Ki 不会变好。拆 R47 上 20V/V 档（σ 降到约 0.44A）后再做这一步。")
+                   f"（按 20V/V 档估计，8 点平均后），3A 目标被噪声淹没，"
+                   f"调 Kp/Ki 不会变好。先跑 1.4 确认 20V/V 档的真实 σ。")
     return ok, detail
 
 
@@ -920,8 +1126,8 @@ def t_torque_hold(m: MotorController) -> Result:
     if not ok:
         detail += (f" 波动幅度 {hi - lo:.2f}A 已超过判据窗口 2.5A，"
                    f"而噪声本身就能造成 {2 * NOISE_PEAK_A:.1f}A 的峰峰值 —— "
-                   f"这是 5V/V 档的噪声水平，不是限流没起作用。"
-                   "拆 R47 上 20V/V 档后再做这一步。")
+                   f"这是当前档位的噪声水平，不是限流没起作用。"
+                   "先跑 1.4 确认 20V/V 档的真实 σ 再重跑这一步。")
     return ok, detail
 
 
@@ -943,43 +1149,115 @@ def t_torque_reverse(m: MotorController) -> Result:
               "判据：电流 2.4~3.9A 且位置减少。")
     if not ok and dp < 0:
         detail += (" 方向是对的（位置在减少），电流读数偏出判据是噪声导致的，"
-                   f"σ≈{NOISE_SIGMA_FILT_A:.2f}A。拆 R47 上 20V/V 档后再做这一步。")
+                   f"σ≈{NOISE_SIGMA_FILT_A:.2f}A（按 20V/V 档 1/4 估计，待实测校准）。")
     return ok, detail
 
 
 def t_pos_one_rev(m: MotorController) -> Result:
-    m.zero()
-    time.sleep(0.8)
+    # 先记下清零前的计数。上一版直接 Z -> R1 -> 读终点：一旦 Z 没生效，
+    # R1 的目标是"当前计数 + 24"，终点会是"清零前计数 + 24"，看起来像位置环跑飞，
+    # 其实可能只是计数没归零（2026-12-04 21:15 那次 6.1 就是终点 3805、误差 +3781）。
+    pre = m.read_state(timeout=0.5)
+    pre_pos = pre.pos if pre is not None else None
+
+    # Z 必须确认生效再往下走：计数没归零时 R1 会让电机转上百圈。
+    post = None
+    ack = False
+    zlines: List[str] = []
+    for _ in range(2):
+        m.zero()
+        # Z 的应答是 $E,0,zeroed；read_state() 会把非 $T 行丢掉，所以这里自己收。
+        ack = False
+        zlines = []
+        t_end = time.time() + 0.6
+        while time.time() < t_end:
+            for line in m.poll_lines(0.05):
+                zlines.append(line)
+                if line.startswith("$E,0,zeroed"):
+                    ack = True
+            if ack:
+                break
+        post = m.read_state(timeout=0.5)
+        if post is not None and abs(post.pos) <= 2:
+            break
+        time.sleep(0.5)          # 电机可能还在转，等它停下再试一次
+
+    if post is None or abs(post.pos) > 2:
+        m.stop()
+        post_txt = "读不到遥测" if post is None else f"{post.pos}（rpm={post.rpm:.1f}）"
+        return False, (
+            f"Z 未生效：清零前计数 {pre_pos}，发 Z 后计数仍是 {post_txt}，"
+            f"收到 zeroed 应答={'是' if ack else '否'}"
+            + ("，且 Z 时电机还在运行（收到停机事件）" if _has_stop_event(zlines) else "")
+            + "。计数没归零时 R1 的目标是『当前计数+24』，电机可能转上百圈，所以不再往下走。"
+              "先查：Z 命令有没有到固件、电机是不是还在转。")
+
     m.move_revs(1)
-    st = m.wait_settle(timeout=12.0, quiet=0.4, rpm_eps=8.0)
+    others: List[str] = []
+    frames: List[MotorState] = []
+    st = m.wait_settle(timeout=12.0, quiet=0.4, rpm_eps=8.0, others=others,
+                       frames=frames)
+    _drain_diag(m, others)
     m.stop()
+    dump = _dump_frames("6.1", frames)
+    note = f"\n原始帧已存：{dump}" if dump else ""
+    note += _diag_note(others)
     if st is None:
-        return False, "12 秒内没有停稳（可能在一直转，或位置保护已经停机）。"
-    err = st.pos - COUNTS_PER_REV
+        return False, ("12 秒内没有停稳（可能在一直转，或位置保护已经停机）。"
+                       + ("期间收到 $E,9 停机事件。" if _has_stop_event(others)
+                          else "期间没有收到 $E,9 停机事件。") + note)
+    disp = st.pos - post.pos
+    err = disp - COUNTS_PER_REV
     ok = abs(err) <= 3
-    return ok, f"目标 {COUNTS_PER_REV} count（电机轴 1 圈），实际 {st.pos}，误差 {err:+d}（判据 ±3）。"
+    return ok, (f"清零前计数 {pre_pos}，Z 后 {post.pos}（应答{'已收到' if ack else '未收到'}）；"
+                f"目标 {COUNTS_PER_REV} count（电机轴 1 圈），实际位移 {disp}，"
+                f"终点计数 {st.pos}，误差 {err:+d}（判据 ±3）。"
+                + ("期间收到 $E,9 停机事件。" if _has_stop_event(others) else "") + note)
 
 
 def t_pos_repeat(m: MotorController) -> Result:
     m.zero()
     time.sleep(0.8)
     trace: List[int] = []
+    others: List[str] = []
+    frames: List[MotorState] = []
+    steps: List[str] = []
+
+    def _note() -> str:
+        dump = _dump_frames('6.2', frames)
+        out = '\n原始帧已存：' + dump if dump else ''
+        if others:
+            out += '\n固件打印：' + ' | '.join(others[:8])
+        out += _diag_note(others)
+        return out
+
+    def _one(idx: int, revs: int, what: str) -> Optional[MotorState]:
+        # 发指令前先清掉串口里积压的旧帧：wait_settle 靠「连续 quiet 秒 rpm 很小」
+        # 判停稳，旧帧会先把 calm_since 点着，等固件标定完第一帧回来就直接返回。
+        m.flush_input(quiet=0.05, max_time=0.2)
+        m.move_revs(revs)
+        st = m.wait_settle(timeout=10.0, quiet=0.4, rpm_eps=8.0,
+                           others=others, frames=frames)
+        _drain_diag(m, others)
+        steps.append(what + str(idx + 1) + ': ' + ('停在 %d' % st.pos if st else '没停稳'))
+        return st
+
     for i in range(3):
-        m.move_revs(1)
-        st = m.wait_settle(timeout=10.0, quiet=0.4, rpm_eps=8.0)
+        st = _one(i, 1, '正转')
         if st is None:
-            return False, f"第 {i + 1} 次正转没有停稳。"
+            return False, '第 %d 次正转没有停稳。' % (i + 1) + _note()
         trace.append(st.pos)
-        m.move_revs(-1)
-        st = m.wait_settle(timeout=10.0, quiet=0.4, rpm_eps=8.0)
+        st = _one(i, -1, '回程')
         if st is None:
-            return False, f"第 {i + 1} 次回程没有停稳。"
+            return False, '第 %d 次回程没有停稳。' % (i + 1) + _note()
         trace.append(st.pos)
+
     m.stop()
     worst = max(abs(x) for x in trace[1::2]) if len(trace) >= 2 else 999
     ok = worst <= 6
-    return ok, (f"往复轨迹 {trace}（奇数位是每次回到原点的位置）。"
-                f"最大回零偏差 {worst} count，判据 ≤6。")
+    return ok, (f'往复轨迹 {trace}（奇数位是每次回到原点的位置）。'
+                f'最大回零偏差 {worst} count，判据 ≤6。'
+                + '\n各段停稳：' + '；'.join(steps) + _note())
 
 
 def t_pos_runaway(m: MotorController) -> Result:

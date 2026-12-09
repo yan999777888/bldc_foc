@@ -31,3 +31,4 @@ __pycache__/
 # 调试向导的本地状态（每台机器各自一份，不入库）
 host/debug_results.json
 host/调试报告_*.md
+host/logs/

@@ -35,7 +35,10 @@ void               Hall_Sample(void);
 
 /* 电频率 = 1 / (6 x 跳变间隔) */
 float              Hall_GetElecFreqHz(void);
-/* 机械转速 rpm = 60e6 / (period_us x 6 x 极对数) */
+/* 机械转速 rpm = 60e6 / (cycle_us x 极对数)，
+ * cycle_us = 最近 6 个边沿间隔之和（一个完整电周期），
+ * 用整电周期而不是单边沿，是为了抵消霍尔贴装误差和转子偏心带来的
+ * 每转 6 次的系统性纹波。攒不够 6 个间隔时退回单边沿估计。 */
 float              Hall_GetSpeedRpm(uint8_t pole_pairs);
 /* 电角度（0~360，按步数估算，不含步内插值） */
 float              Hall_GetElecAngleDeg(void);
@@ -65,11 +68,35 @@ typedef struct {
     int32_t  count;
     uint32_t edges;
     uint32_t period_us;
+    uint32_t cycle_us;       /* 最近 6 个边沿间隔之和（一个电周期），转速实际用它 */
+    uint8_t  cycle_fill;     /* 6 边沿累加器已经攒了几个间隔（<6 时退回单边沿估计） */
     uint32_t since_edge_ms;  /* 距上一次被接受的边沿多少毫秒 */
+    uint32_t dt[6];          /* 最近 6 个被接受的边沿间隔(us)：转速窗口就是这 6 个间隔的和 */
+    uint32_t since_us;       /* 距上一个被接受的边沿多少微秒 */
     float    rpm;            /* Hall_GetSpeedRpm() 的实际返回值 */
 } hall_diag_t;
 
 void               Hall_GetDiag(hall_diag_t *out);
+
+/* 角度估计（只用于诊断打印，暂不参与控制）。
+ * 霍尔只有 6 个电角度状态，位置只能在边沿处更新，分辨率 15 度机械角。
+ * 边沿之间按“上一个边沿的间隔预测值”外推，可以得到带小数的位置。
+ *
+ * 两个必须知道的限制：
+ *   1) 转子一停 since 会一直增长，外推分数会跑到 1，那时读数会凭空多出
+ *      1 个 count。所以 since >= 预测间隔时直接判 valid=0，退回整数 count。
+ *   2) 减速过程中预测间隔偏大，外推会偏乐观。err_deg / err_max_deg 就是
+ *      用来量化这个偏差的：每个边沿到来时，实际间隔和预测间隔差多少。 */
+typedef struct {
+    int32_t  count;         /* 整数 count（霍尔边沿计数） */
+    float    pos_f;         /* 位置估计（count，带小数）；valid=0 时等于 count */
+    float    frac_deg;      /* 当前这段已走过的电角度 0~60；valid=0 时为 0 */
+    float    err_deg;       /* 最近一次边沿处外推的偏差（电角度）；未统计时为 0 */
+    float    err_max_deg;   /* 运行以来 |err_deg| 的最大值 */
+    uint8_t  valid;         /* 1 = 外推有效（since < 预测间隔且方向已知） */
+} hall_est_t;
+
+void               Hall_GetEst(hall_est_t *out);
 
 /* 每次霍尔跳变后回调（弱函数，默认空实现，在 main.c 里接管换相） */
 void               Hall_OnEdge(uint8_t raw);

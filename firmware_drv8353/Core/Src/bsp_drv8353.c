@@ -23,23 +23,14 @@ static TIM_HandleTypeDef htim1;
 static uint8_t  s_step   = 0;
 static int8_t   s_dir    = 1;        /* +1 正转 / -1 反转 */
 
-/* 反转换相：把 HA 与 HB 对调。配合 apply_step 里的相位对调，
- * 等价于物理上把两根相线和两根霍尔线同时交换。 */
-static const uint8_t MIRROR_RAW[8] = {0,1,4,5,2,3,6,7};
 
-static inline uint8_t swap_ph(uint8_t ph)
-{
-    if (ph == PH_A) return PH_B;
-    if (ph == PH_B) return PH_A;
-    return PH_C;
-}
 static uint8_t  s_gate_on = 0;      /* 栅极是否已使能 */
 static float    s_duty   = 0.0f;
 static uint16_t s_ccr    = 0;
 
 /* 当前实际接线用的 PWM 相（已经过方向交换）。
  * 必须有这个变量：s_step 存的是"未交换"的步号，反转时 apply_step 做了
- * swap_ph 交换，如果 DRV_SetDuty 还按 STEP_TBL[s_step].pwm 去写，
+ * 高边/低边对调 交换，如果 DRV_SetDuty 还按 STEP_TBL[s_step].pwm 去写，
  * 就会写到另一相上（实测表现为反转时占空比加到"低边常通相"上）。 */
 static uint8_t  s_pwm_ph = PH_C;
 
@@ -287,10 +278,15 @@ static void apply_step(uint8_t step)
     uint8_t low = STEP_TBL[step].low;
     uint8_t flo = STEP_TBL[step].flo;
 
-    if (s_dir < 0) {                /* 反向：A/B 两相交换 */
-        pwm = swap_ph(pwm);
-        low = swap_ph(low);
-        flo = swap_ph(flo);
+    /* 反转 = 同一对导通相里把高边和低边对调（step k -> step k+3）。
+     * 电流方向反了，产生的转矩正好反号，悬空相不变 —— 和正转完全对称。
+     *
+     * 之前是「镜像霍尔位 + A/B 两相互换」，两件事合起来等于只把磁场
+     * 往回转了 60 度，转矩并没有反号：正转时磁场本来就超前转子约 90 度，
+     * 退 60 度之后仍然超前约 30 度，电机照样正转，只是力矩角很差，
+     * 相电流比正转大一个量级（2026-12-07 4.4 实测）。 */
+    if (s_dir < 0) {
+        uint8_t tmp = pwm; pwm = low; low = tmp;
     }
 
     s_step = step;
@@ -332,9 +328,6 @@ int8_t DRV_GetDirection(void)
 void DRV_ApplyHall(uint8_t hall_raw)
 {
     uint8_t raw = (uint8_t)(hall_raw & 0x07u);
-    if (s_dir < 0) {
-        raw = MIRROR_RAW[raw];      /* 反向：霍尔 HA/HB 也对调 */
-    }
     int8_t st = HALL2STEP[raw];
     if (st < 0) {
         DRV_Coast();        /* 霍尔状态非法（000/111）：立即关管，别赌 */

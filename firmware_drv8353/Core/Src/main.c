@@ -35,7 +35,7 @@
  * ========================================================================== */
 
 /* 固件版本，只用于上位机核对"烧进去的到底是哪一版"，改动控制逻辑时手动加一 */
-#define FW_VER                  "1.5"
+#define FW_VER                  "3.1"
 
 /* ★电机极对数：断电手转一圈，数霍尔完整循环几次（100->110->...->101->100）。
  * Z5BLD500-48GU-30S 实测：手转一圈 E=24 个边沿 -> 24/6 = 4 极对（8 极）。 */
@@ -85,7 +85,16 @@
 #define SPEED_TARGET_RPM        300.0f  /* 目标转速 */
 #define SPEED_KP                0.0008f /* 每 rpm 误差给多少占空比 */
 #define SPEED_KI                0.00003f/* 积分，1kHz 调用 */
+#define SPEED_REF_RAMP_RPM_PER_MS 1.0f   /* 目标转速斜坡：每毫秒最多变这么多 rpm */
 #define SPEED_DUTY_MAX          0.35f   /* 占空比上限，防止堵转时硬顶 */
+
+/* 低速降增益：霍尔测速的群延迟和转速成反比（6 边沿累加 = 2.5 个边沿间隔，
+ * 450rpm 时 14ms、300rpm 时 28ms、150rpm 时 42ms）。增益不跟着降，低速时
+ * "环路增益 / 延迟"成倍偏高，必然振荡。增益按 rpm / SPEED_GAIN_REF_RPM 缩放，
+ * 下限 SPEED_GAIN_MIN（起转时 rpm=0，不能把增益压到 0），
+ * SPEED_GAIN_REF_RPM 以上不缩放 —— 那一段本来就稳，不要去碰。 */
+#define SPEED_GAIN_REF_RPM      300.0f
+#define SPEED_GAIN_MIN          0.3f
 #define SPEED_REV_RPM           60.0f   /* 低于这个转速才允许换向 */
 #define SPEED_RPM_ABS_MAX       3000    /* 目标转速绝对值上限（铭牌值） */
 
@@ -96,7 +105,24 @@
 #define POS_KP_V                0.0008f /* 速度环 P */
 #define POS_KI_V                0.000015f/* 速度环 I（1kHz） */
 #define POS_DUTY_MAX            0.50f   /* 位置模式占空比上限 */
-#define POS_DEADBAND            2       /* 到位判定：±2 count = ±30 度电角度（1 count = 15 度机械角） */
+/* 到位判定死区。2026-12-07：6.1 / 6.2 六次停位全部落在 aperr=2，一次不差
+ * （22 / 0 / 22 / 0 / 22 / 0），说明定位误差就是死区本身，既不是抖动也不是
+ * 定位不准 —— 刹车点跟着死区走，停在 target-死区 这个边沿上。
+ *
+ * 2026-12-08 改成 0：只有死区归零才会正好停在目标边沿上，6.1 那个
+ * “转一圈差 2 count（30 度机械角）”才消得掉。
+ * 依据：6.2 原始帧里刹车瞬间转速 31rpm，之后 pos 一个 count 都没动，
+ * 说明滑行不到 1 个 count，落到目标边沿后不会冲过头。
+ *
+ * 1 count 仍是霍尔反馈的硬下限：实测误差能到 0，但真实残差仍在 15 度以内。
+ * 要更细只能靠角度估计（hall_est_t，目前只打印诊断，不进到位判定）。 */
+#define POS_DEADBAND            0       /* 0 = 必须正好停在目标边沿上 */
+
+/* “位置无进展”看门狗的阈值，单独拆出来。
+ * 死区归零后如果还沿用 POS_DEADBAND，只要 aperr>=1 持续 3 秒就会停机，
+ * 而 aperr=1 恰恰是“差一点没到位、正在往回赶”的正常中间态。
+ * 真跑飞或方向反了，误差会一路涨大，2 count 足够区分这两种情况。 */
+#define POS_WATCH_ERR           2       /* 3 秒内误差没变小且 > 2 count 就停机 */
 
 /* 力矩（电流）环。反馈是三相电流绝对值最大者（六步换相下任何时刻只有两相导通）。
  *
@@ -145,6 +171,7 @@ static uint8_t   s_clk_fallback = 0;    /* 1 = HSE 起振失败，已降级到 HSI */
 static float     s_spd_int      = 0.0f; /* 速度环积分项 */
 static float     s_spd_target   = 300.0f; /* 速度模式目标 rpm，可由串口改，可为负=反转 */
 static int8_t    s_spd_dir      = 1;      /* 速度模式当前方向，符号取自 s_spd_target */
+static float     s_spd_ref      = 0.0f; /* 速度环实际追的参考转速（斜坡后） */
 static uint32_t  s_spd_rev_ms   = 0;      /* 换向等待计时起点，超时保护用 */
 static int32_t   s_pos_target   = 0;    /* 位置模式目标 count */
 static float     s_pos_int      = 0.0f; /* 位置环速度积分 */
@@ -152,6 +179,23 @@ static int8_t    s_pos_dir      = 1;    /* 位置模式当前方向 */
 static int32_t   s_pos_best     = 0x7FFFFFFF; /* 位置模式见过的最小误差 */
 static uint32_t  s_pos_ok_ms    = 0;    /* 上次刷新最小误差的时刻 */
 static uint8_t   s_pos_braking  = 0;    /* 1 = 到位刹车中，暂停换相 */
+
+/* 到位瞬间的诊断锁存（只打印，不参与控制）。
+ * 刹车那一刻 count 刚跳到目标边沿、since≈0，所以 pos_f 必然≈目标 ——
+ * 它量的是"到达点准不准"，不是过转量。真正的过转是刹车之后的滑行，
+ * 而滑行期间估计器会按恒速一路外推到 count+1 再判无效，读不出残差。
+ * 滑行距离 ≈ v²/(2a)，所以把到位瞬间的转速一并锁存，它才是决定过转的量。
+ * period_us 是一阶平滑后的间隔（p = 3p/4 + dt/4，时间常数约 3~4 个边沿），
+ * 比 6 边沿窗口的 rpm_u 新鲜（20rpm 时窗口滞后 750ms，平滑值约 150ms），
+ * 但它不是最近一个边沿的原始间隔，别当单边沿读数用。 */
+static uint8_t   s_arr_latched  = 0;    /* 1 = 已锁存过到位瞬间 */
+static uint32_t  s_arr_seq      = 0;    /* 第几次到位（6.2 往复会数到 6） */
+static int32_t   s_arr_count    = 0;    /* 到位瞬间的整数 count */
+static float     s_arr_pos_f    = 0.0f; /* 到位瞬间的 pos_f */
+static float     s_arr_frac     = 0.0f; /* 到位瞬间本段已走过的电角度 */
+static uint8_t   s_arr_valid    = 0;    /* 到位瞬间估计是否有效 */
+static uint32_t  s_arr_period   = 0;    /* 到位瞬间一阶平滑后的间隔 us */
+static float     s_arr_rpm      = 0.0f; /* 到位瞬间速度环看到的 rpm（6 边沿窗口） */
 static float     s_trq_target   = 0.0f; /* 力矩模式目标相电流 A */
 static float     s_trq_int      = 0.0f; /* 力矩环积分 */
 static int8_t    s_trq_dir      = 1;    /* 力矩模式方向 */
@@ -161,6 +205,51 @@ static float     s_trq_ki       = TRQ_KI;
 static volatile uint8_t s_oc_fast = 0;  /* 中断里发现瞬时过流，等主循环处理 */
 static volatile float   s_ipk     = 0.0f;  /* 相电流峰值保持（约 50ms 衰减） */
 static volatile float   s_i_pub[3];     /* 中断发布的滤波后三相电流，主循环读这个 */
+
+/* ---- FOC 预研：只读诊断，不参与控制 ----
+ * 目的：量一下现有六步换相的电流矢量幅值在一个电周期内波动多大，
+ * 再决定 FOC 值不值得做。
+ *
+ * Clarke 用等幅值形式：|i| = sqrt(ia^2 + ib^2) 就是电流矢量幅值。
+ * 六步换相下任一时刻只有两相导通（一相 +I、一相 -I、第三相 0），
+ * 所以理想 |i| 恒为 2I/sqrt(3) ≈ 1.155 I —— 它不随换相步变化。
+ * |i| 的波动只来自换相电流跌落和绕组电流纹波，这部分不需要转子角度。
+ *
+ * FW 3.0 改成"按换相状态分组求均值"，不再报 min/max：
+ * min/max 是噪声最敏感的统计量。FW 2.9 实测 |i| 最小 0.02 / 最大 1.82 /
+ * 平均 0.31，而 32 点平均后的纯噪声 |i| 平均就有 0.307、最大 0.665，
+ * 信号和噪声分不开。分组后每个状态 ~16 个样本（150rpm），单组噪声降到
+ * 0.06A，直接给出"六个换相状态各自的 |i| 均值"—— 这才是六步纹波该有的形状，
+ * 也是以后和 FOC 对比的基准。
+ *
+ * Park 需要转子电角度，这里用估计器的 pos_f（1 count = 60 度电角度）。
+ * 但霍尔边沿和转子 d 轴的夹角从来没标定过，所以 Id/Iq 的绝对值没有意义，
+ * 只有它们在一个电周期内的波动幅度有意义，不能当成转矩脉动读。 */
+static struct {
+    int32_t  last_count;                 /* 上次采样时的霍尔计数，用来发现边沿 */
+    uint16_t armed;                      /* 1 = 已对齐到边沿并在累积 */
+    uint16_t bucket;                     /* 当前换相状态 0..5 */
+    uint16_t edges;                      /* 自上次发布以来经过的边沿数 */
+    uint16_t n[6];                       /* 每个状态的样本数 */
+    float    imag_sum[6];                /* 每个状态的 |i| 累加 */
+    float    iq_sum[6];
+    float    id_sum[6];
+    uint16_t est_ok;                     /* 估计器判有效的拍数 */
+    uint16_t total;                      /* 本窗口总拍数 */
+} s_foc_acc;
+
+static struct {
+    float    imag[6];                    /* 六个换相状态的 |i| 均值 */
+    float    span;                       /* 六个均值里最大-最小 */
+    float    rip;                        /* span / 最大值，% */
+    float    imag_avg;                   /* 六个均值的平均 */
+    float    iq_avg, id_avg;
+    uint16_t nmin, nmax;                 /* 每组样本数的最小/最大 */
+    uint16_t total;
+    uint16_t est_pct;                    /* 窗口内估计器有效的比例 */
+    float    err_max_deg;                /* 本次运行以来外推偏差的最大值 */
+    uint8_t  valid;
+} s_foc_res;
 
 /* 实际生效的过流阈值。motor_start 按实测噪声算出来后写进来，
  * 保护逻辑只读这两个值，不再直接用 IPHASE_HARD_A / IPHASE_MAX_A。 */
@@ -194,15 +283,22 @@ static void btn_scan(void);
 static void motor_start(mode_e m);
 static void motor_stop(const char *why);
 static void task_1ms(void);
+static void task_foc_probe(void);
 static void task_report(void);
 static void task_position(void);
 static void task_cmd(void);
 static void task_telemetry(void);
 
+/* 霍尔/电流异常诊断：只打印，不参与任何控制（见 task_hall_diag 实现处说明） */
+static void task_hall_diag(void);
+
 /* ==========================================================================
  *                                  主函数
  * ========================================================================== */
 
+/* 2026-12-09：本函数的初始化段在一次工具误操作中被删，已按 git HEAD 的
+ * 结构重建。调用序列与每条 printf 字符串用原始 main.o 的 77 个重定位符号
+ * 逐项比对过，完全一致；若日后发现初始化行为异常，优先怀疑这里。 */
 int main(void)
 {
     HAL_Init();
@@ -302,6 +398,8 @@ int main(void)
             last_1ms = now;
             task_1ms();
             task_telemetry();
+            task_foc_probe();
+            task_hall_diag();
         }
         if ((uint32_t)(now - last_5ms) >= 5u) {
             last_5ms = now;
@@ -321,6 +419,11 @@ int main(void)
 
 void Hall_OnEdge(uint8_t raw)
 {
+    /* 换相：上报用的慢速滑动平均必须清空，否则 1.6ms 的窗口会跨霍尔状态，
+     * 把相邻状态的导通电流混进本状态的"悬空相"（实测残差几乎全部来自这条尾巴）。
+     * 这一句必须放在下面的 if 之外：停机和其它模式下同样要清。 */
+    ADC_ResetSlowAvg();
+
     if (g_mode == MODE_HALL) {
         DRV_ApplyHall(raw);
     } else if ((g_mode == MODE_POS && !s_pos_braking) || g_mode == MODE_TORQUE) {
@@ -356,7 +459,7 @@ static void task_position(void)
     if (aperr < s_pos_best) {
         s_pos_best    = aperr;
         s_pos_ok_ms   = now;
-    } else if (aperr > POS_DEADBAND && (uint32_t)(now - s_pos_ok_ms) > 3000u) {
+    } else if (aperr > POS_WATCH_ERR && (uint32_t)(now - s_pos_ok_ms) > 3000u) {
         motor_stop("位置无进展(方向反/堵转)");
         return;
     }
@@ -365,6 +468,21 @@ static void task_position(void)
      * 只靠滑行的话每次停的位置都不一样（惯量小也会漂），
      * 短接绕组能把转速迅速压到 0，重复性明显好。 */
     if (aperr <= POS_DEADBAND) {
+        if (!s_pos_braking) {
+            /* 只在"刚进入到位态"的那一拍锁存：之后每毫秒都会重入这个分支 */
+            hall_est_t  est;
+            hall_info_t hi;
+            Hall_GetEst(&est);
+            Hall_GetCopy(&hi);
+            s_arr_latched = 1u;
+            s_arr_seq++;
+            s_arr_count  = pos;
+            s_arr_pos_f  = est.pos_f;
+            s_arr_frac   = est.frac_deg;
+            s_arr_valid  = est.valid;
+            s_arr_period = hi.period_us;
+            s_arr_rpm    = rpm_u;
+        }
         s_pos_int     = 0.0f;
         s_duty        = 0.0f;
         s_duty_target = 0.0f;
@@ -639,6 +757,7 @@ static void task_1ms(void)
                 return;
             }
             s_spd_dir = want;
+            s_spd_ref = 0.0f;      /* 新方向从 0 重新斜坡 */
             s_spd_int = 0.0f;
             s_duty    = 0.0f;
             DRV_SetDirection(want);
@@ -648,13 +767,51 @@ static void task_1ms(void)
         }
         s_spd_rev_ms = HAL_GetTick();       /* 方向一致，计时清零 */
 
-        float err = fabsf(s_spd_target) - rpm;
+        /* ---- 目标转速斜坡 ----
+         * 2026-12-07：实测 300rpm 起转超调约 26%（峰值约 382rpm）。离线仿真里单调 PI 增益
+         * 压不下去（KP 提到 3 倍仍有约 20%），瓶颈是起转时占空比顶到 0.35（稳态 0.17 的两倍）
+         * 加上电机的滞后（仿真里按 180ms 假设，这个值是由起转峰值反推的，不是实测）。
+         * 所以改成把指令本身变缓：每毫秒最多变 1rpm。
+         * 斜坡能把超调压到多少只是仿真预测（约 13%），以实测为准。
+         * 双向都限速，串口中途改目标时同样走斜坡。
+         * 注意：下面的增益缩放系数 k 仍然挂指令目标 s_spd_target，不挂 s_spd_ref ——
+         * 挂 s_spd_ref 的话起转初期 k 只有 0.3，斜坡就白加了。 */
+        float tgt = fabsf(s_spd_target);
+        if (s_spd_ref < tgt) {
+            s_spd_ref += SPEED_REF_RAMP_RPM_PER_MS;
+            if (s_spd_ref > tgt) s_spd_ref = tgt;
+        } else if (s_spd_ref > tgt) {
+            s_spd_ref -= SPEED_REF_RAMP_RPM_PER_MS;
+            if (s_spd_ref < tgt) s_spd_ref = tgt;
+        }
 
-        s_spd_int += SPEED_KI * err;
+        float err = s_spd_ref - rpm;
+
+        /* ---- 增益按转速缩放（低速降增益）----
+         *
+         * 2026-12-05 把测速改成 6 边沿累加之后，200rpm 以上已经稳了，200rpm 以下
+         * 还是一抽一抽。边界正好落在"延迟 / 增益"上：延迟与转速成反比，
+         * 150rpm 时 42ms，是 300rpm 的两倍，而增益没变。
+         * 症状链：占空比冲高 -> 转速冲过目标 -> PI 把占空比压到 0
+         * （两个导通相都只走下桥 = 能耗制动）-> 电机被刹停 -> 再起转。
+         *
+         * 缩放系数挂在**目标转速**上，不是实测转速：挂在实测转速上时，超调阶段
+         * 转速冲高 -> k 回到 1.0 -> 正好在最该收着的时候给了满增益，刹车更狠。
+         * 挂在目标上，每个指令对应一个固定增益，起转和超调两个阶段都偏温和。
+         *
+         * 设计上的估算（不是实测）：6 边沿累加的群延迟约 2.5 个边沿间隔
+         * = 6250/rpm 毫秒，增益按 rpm/300 缩放后 增益 x 延迟 约为 20.8ms，
+         * 全转速一致；现在 200rpm（未缩放，约 31ms）已实测稳定，方向是对的。
+         * 占空比上升斜率不缩放，起转时的"顶一下"还在，电机照样推得动。 */
+        float k = fabsf(s_spd_target) * (1.0f / SPEED_GAIN_REF_RPM);
+        if (k < SPEED_GAIN_MIN) k = SPEED_GAIN_MIN;
+        if (k > 1.0f)            k = 1.0f;
+
+        s_spd_int += SPEED_KI * k * err;
         if (s_spd_int < 0.0f)          s_spd_int = 0.0f;
         if (s_spd_int > SPEED_DUTY_MAX) s_spd_int = SPEED_DUTY_MAX;
 
-        float d = s_spd_int + SPEED_KP * err;
+        float d = s_spd_int + SPEED_KP * k * err;
         if (d < 0.0f)           d = 0.0f;
         if (d > SPEED_DUTY_MAX) d = SPEED_DUTY_MAX;
 
@@ -710,6 +867,7 @@ static void motor_start(mode_e m)
     s_duty_target = 0.0f;
     s_trq_int     = 0.0f;
     s_pos_braking = 0;
+    s_arr_latched  = 0u;   /* 上一段的到位锁存作废，别让它在新一段开头继续打印 */
     s_oc_fast     = 0;
     s_ipk         = 0.0f;
     DRV_SetDuty(0.0f);
@@ -861,6 +1019,7 @@ static void motor_start(mode_e m)
          * 不写这一句的话 s_dir 会沿用上一次位置/力矩模式留下的值，
          * 表现为“一进速度模式就往反方向加速”，转速环还认为自己在追 300rpm。 */
         s_spd_dir    = (s_spd_target >= 0.0f) ? 1 : -1;
+        s_spd_ref    = 0.0f;
         s_spd_rev_ms = HAL_GetTick();
         DRV_SetDirection(s_spd_dir);
     }
@@ -996,18 +1155,358 @@ static void btn_scan(void)
  *                             1Hz 数据打印
  * ========================================================================== */
 
-/* 取一次瞬时相电流；驱动器没使能时返回全 0。
- * 数据来自中断发布的快照，主循环不直接读 ADC 缓冲，避免抢同一份缓存。 */
+/* 取上报用相电流；驱动器没使能时返回全 0。
+ *
+ * 原来这里直接取 s_i_pub —— 那是 0.4ms 滑动平均的一个单点快照，遥测发出去之后
+ * 外部绘图工具画出来的电流就是一条乱跳的线。改成取 1.6ms 的慢速滑动平均。
+ *
+ * 1.6ms 远短于一个霍尔状态（300rpm 时 8.3ms、150rpm 时 16.7ms），
+ * 所以 3.2 的“按霍尔状态分组求均值”不会被抹平。
+ * 电流环和软件保护仍然走 ADC_GetPhaseCurrents() 的 0.4ms 那一份，延迟没被拖慢。 */
 static void read_currents_now(float *ia, float *ib, float *ic)
 {
     if (!DRV_IsEnabled()) {
         *ia = *ib = *ic = 0.0f;
         return;
     }
-    *ia = s_i_pub[0];
-    *ib = s_i_pub[1];
-    *ic = s_i_pub[2];
+    ADC_GetPhaseCurrentsSlow(ia, ib, ic);
 }
+
+
+
+/* ==========================================================================
+ *  霍尔 / 电流异常诊断（只打印，不改任何控制量）
+ *
+ *  2026-12-09 10:33 的 4.2 实测：450rpm 段转速读数掉到 373rpm（正常 453），
+ *  掉完又跳回；同一批原始帧里 pos 增量全程正常（9~10 count/帧，与真实
+ *  边沿率 453.75rpm 吻合），说明转子没掉速，是"读数"错了。
+ *
+ *  再看相电流：凹坑前后约 600ms，相电流从 0.8A 塌到 ~0.15A（只剩噪声，
+ *  符号还在乱跳），转速凹坑正好发生在电流恢复的那一刻。两次运行
+ *  （103305 / 103330）都是这个先后关系。
+ *
+ *  所以要盯的是电流/ADC 这条链，不是霍尔状态机：把真实/快/慢三份电流、
+ *  共模、驱动器状态、霍尔 6 边沿窗口的 6 个间隔一次打全，下次跑就能定位。
+ *
+ *  触发条件（满足任一且连续 200ms 才确认；打印限流 300ms 一行）：
+ *   1) 电机在跑、占空比 >= 0.12，但相电流峰值 < 0.25A（电流塌陷）
+ *   2) 霍尔窗口 6 个间隔的离散度 > 25%（某个间隔被拉长/压短）
+ *      正常离散度 < 10%（霍尔片贴装误差 ±1~2 度）
+ *
+ *  ---------------------------------------------------------------------------
+ *  2026-12-09 修订（本版）
+ *  ---------------------------------------------------------------------------
+ *  a) 离散度只在 cycle_fill == 6 时才算。s_dt[] 没填的槽位是 0，直接参与
+ *     计算会让 dmin=0、davg 被拉小，离散度虚高到接近 100% —— 每次
+ *     motor_start 之后 6 个边沿以内必然误报。
+ *  b) 增加 rf/av/sp/sn/rt/bd 六个字段。rt = since_us / 窗口最大间隔，直接
+ *     对应 bsp_hall.c 里 `since > ref + ref/4` 那个 25% 门槛：若 dt 平稳而
+ *     rt 在 125 附近反复穿越，说明是这条 since 上界在压读数，不是转子掉速。
+ *     bd 是用同一次 since_us 折算出的转速上界。
+ *  c) 增加 why=C/H/B/R（塌陷/离散/两者/恢复），并要求连续 2 拍才确认，
+ *     避免单拍毛刺误报。
+ *  d) 打印限流 300ms。fputc 走 HAL_UART_Transmit(...,1,100) 是逐字节阻塞的，
+ *     115200 下 86.8us/字符，本行约 215 字符 = 18.7ms 阻塞。原来 100ms 一行
+ *     等于 18% 的时间 1kHz 控制（含过流/故障保护）不跑，足以自己制造出
+ *     "占空比在跑但电流塌陷"。采样仍 100ms，只限制打印。
+ *
+ *  字段含义（按打印顺序）：
+ *     d       实际占空比
+ *     en/f    DRV 使能 / nFAULT（1 = 有故障）
+ *     ocf     中断级瞬时过流标志
+ *     r       Hall_GetSpeedRpm() 原值，未滤波
+ *     bd      用同一次 since_us 折算的转速上界
+ *     I32     32 点滑动平均（1.6ms，遥测 / 3.2 用），单位 mA
+ *     I8      8 点滑动平均（0.4ms，电流环 / 软件保护用），单位 mA
+ *     Ir      同一拍瞬时值（未滤波），单位 mA
+ *     cm      (a+b+c)/3 共模，单位 mA；稳定偏离 0 说明三路零点整体漂移
+ *     h/st/ap 霍尔原始值 / 状态机步号 / 实际施加的换相步（反转时 st≠ap）
+ *     fl      cycle_fill；< 6 时 rf / av / sp / rt 都无意义
+ *     dt      最近 6 个被接受的边沿间隔，单位 us
+ *     rf      窗口最大间隔；av 均值；sp 离散度 (max-min)/avg
+ *     sn      距上一个被接受边沿的时间，单位 us
+ *     rt      sn/rf 的百分比；> 125 即越过 bsp_hall.c 的 25% 门槛
+ * ========================================================================== */
+static void task_hall_diag(void)
+{
+    /* 采样 100ms 一拍（便宜）；打印另有限流，见 DIAG_REPEAT_MS */
+    static uint32_t s_next      = 0u;
+    static uint32_t s_last_tx   = 0u;
+    static uint8_t  s_hit       = 0u;   /* 连续命中拍数 */
+    static uint8_t  s_armed     = 0u;   /* 1 = 异常已确认并打印过，等恢复 */
+
+    #define DIAG_CONFIRM_N  2u          /* 连续 2 拍（200ms）才确认，滤单拍毛刺 */
+    #define DIAG_REPEAT_MS  300u        /* 异常持续时的重复打印间隔 */
+    #define DIAG_COLLAPSE_A 0.25f       /* 相电流峰值低于此值判为塌陷 */
+    #define DIAG_SPREAD_PCT 25u         /* 6 间隔离散度阈值 */
+
+    float ia, ib, ic;
+    float ra, rb, rc;
+    float peak;
+    float bnd = 0.0f;
+    hall_diag_t hd;
+    uint32_t now = HAL_GetTick();
+    uint32_t dmin, dmax, dsum, davg = 0u, spread = 0u, ref = 0u, rt = 0u, sn;
+    uint8_t  i, collapse, hallbad;
+    char     why;
+
+    if ((int32_t)(now - s_next) < 0) {
+        return;
+    }
+    s_next = now + 100u;
+
+    /* 只在"真的在跑"的时候判断。停机/占空比过低时电流本来就小，
+     * 用塌陷判据会满屏误报。 */
+    if (g_mode == MODE_STOP || s_duty < 0.12f) {
+        s_hit   = 0u;
+        s_armed = 0u;
+        return;
+    }
+
+    read_currents_now(&ia, &ib, &ic);       /* 32 点，1.6ms */
+    peak = fabsf(ia);
+    if (fabsf(ib) > peak) { peak = fabsf(ib); }
+    if (fabsf(ic) > peak) { peak = fabsf(ic); }
+
+    Hall_GetDiag(&hd);
+
+    /* 只统计已经填过的槽位。未填的槽位是 0，算进去会让 dmin=0、
+     * 离散度虚高到接近 100%，起步后必然误报。 */
+    dmin = 0xFFFFFFFFu;
+    dmax = 0u;
+    dsum = 0u;
+    for (i = 0u; i < 6u; i++) {
+        if (i < hd.cycle_fill) {
+            uint32_t d = hd.dt[i];
+            if (d < dmin) { dmin = d; }
+            if (d > dmax) { dmax = d; }
+            dsum += d;
+        }
+    }
+    if (hd.cycle_fill >= 6u && dsum > 0u) {
+        davg   = dsum / 6u;
+        spread = (davg > 0u) ? ((dmax - dmin) * 100u / davg) : 0u;
+        ref    = dmax;
+    }
+
+    /* 距上一个边沿多久，以及与窗口最大间隔的比值。
+     * 这个比值直接对应 bsp_hall.c:379 的 `since > last + last/4` 门槛。 */
+    sn = hd.since_us;
+    if (ref > 0u) {
+        rt = (sn > 1000000u) ? 999u : (sn * 100u / ref);   /* 防 uint32 溢出 */
+    }
+    if (sn > 0u) {
+        bnd = 60000000.0f / ((float)sn * 6.0f * (float)MOTOR_POLE_PAIRS);
+    }
+
+    /* 两条异常 */
+    collapse = (DRV_IsEnabled() && peak < DIAG_COLLAPSE_A) ? 1u : 0u;
+    hallbad  = (hd.cycle_fill >= 6u && spread > DIAG_SPREAD_PCT) ? 1u : 0u;
+
+    if (collapse || hallbad) {
+        if (s_hit < 250u) { s_hit++; }
+    } else {
+        s_hit = 0u;
+    }
+
+    /* ---- 状态机：确认 -> 打印 -> 恢复 ---- */
+    if (!s_armed) {
+        if (s_hit < DIAG_CONFIRM_N) {
+            return;                       /* 还没确认，不打 */
+        }
+        s_armed = 1u;
+    } else if (!collapse && !hallbad) {
+        s_armed = 0u;                     /* 恢复：打一行标记，便于对齐首尾 */
+        why = 'R';
+    } else if ((uint32_t)(now - s_last_tx) < DIAG_REPEAT_MS) {
+        return;                           /* 异常仍在，但没到重复间隔 */
+    }
+
+    if (collapse && hallbad)      { why = 'B'; }
+    else if (collapse)            { why = 'C'; }
+    else                          { why = 'H'; }
+
+    /* 瞬时值必须在打印前取，ADC_GetPhaseRaw 给的是与 I8 同一拍的快照 */
+    ADC_GetPhaseRaw(&ra, &rb, &rc);
+
+    s_last_tx = now;
+
+    printf("[D]%lu why=%c d=%.3f en=%u f=%u ocf=%u r=%.1f bd=%.1f"
+           " | I32=%d/%d/%d I8=%d/%d/%d Ir=%d/%d/%d cm=%+d"
+           " | h=%u st=%d ap=%u fl=%u"
+           " | dt=%lu/%lu/%lu/%lu/%lu/%lu rf=%lu av=%lu sp=%lu sn=%lu rt=%lu\r\n",
+           (unsigned long)now, why,
+           (double)s_duty,
+           DRV_IsEnabled() ? 1u : 0u,
+           DRV_IsFault()   ? 1u : 0u,
+           s_oc_fast       ? 1u : 0u,
+           (double)Hall_GetSpeedRpm(MOTOR_POLE_PAIRS),
+           (double)bnd,
+           (int)(ia * 1000.0f), (int)(ib * 1000.0f), (int)(ic * 1000.0f),
+           (int)(s_i_pub[0] * 1000.0f), (int)(s_i_pub[1] * 1000.0f),
+           (int)(s_i_pub[2] * 1000.0f),
+           (int)(ra * 1000.0f), (int)(rb * 1000.0f), (int)(rc * 1000.0f),
+           (int)(ADC_GetCommonMode() * 1000.0f),
+           (unsigned)hd.raw, (int)hd.step, (unsigned)DRV_GetStep(),
+           (unsigned)hd.cycle_fill,
+           (unsigned long)hd.dt[0], (unsigned long)hd.dt[1],
+           (unsigned long)hd.dt[2], (unsigned long)hd.dt[3],
+           (unsigned long)hd.dt[4], (unsigned long)hd.dt[5],
+           (unsigned long)ref, (unsigned long)davg,
+           (unsigned long)spread, (unsigned long)sn, (unsigned long)rt);
+}
+
+
+/* FOC 预研探针：1kHz 采样，只读，不改任何控制量。
+ *
+ * 窗口 = 相邻两次发布之间的 6 个霍尔边沿 = 一个电周期 = 6 个完整的换相状态。
+ * 窗口对齐到边沿（复位和发布都发生在边沿上），所以每个状态都攒满一整个
+ * 状态间隔的样本，不会出现"首尾两个状态只采到一半"的问题。
+ *
+ * 状态编号跟着霍尔边沿走：正转每边沿 +1、反转 -1，对 6 取模。
+ *
+ * 取数用 32 点滑动平均（1.6ms），不用 s_i_pub 的 8 点（0.4ms）：
+ * 8 点时单相噪声 σ=0.43A，Clarke 后 |i| 的纯噪声平均就有 0.44A，和真实
+ * 电流同量级 —— FW 2.8 实测 0.44/0.04/1.16 与纯噪声理论 0.440/0.050/1.06
+ * 逐位吻合，量到的是噪声。32 点后单相 σ=0.21A。
+ *
+ * 注意 ADC_ResetSlowAvg() 在每次换相时都会清空这个缓冲（见 main.c 换相
+ * 处，为的是不让 1.6ms 窗口跨霍尔状态），所以换相后 1.6ms 内均值是"半满"
+ * 的，噪声偏大（sfill≈20 时 0.27A）。这一段不能跳过：它正好是换相后的
+ * 电流恢复期，跳过等于把要量的换相跌落从样本里挖掉。
+ * 分组之后每组 ~16 个样本里只有 ~1.6 个是半满的，对组均值的噪声影响可忽略。 */
+static void task_foc_probe(void)
+{
+    if (g_mode != MODE_HALL && g_mode != MODE_POS) {
+        s_foc_acc.armed = 0u;
+        s_foc_res.valid = 0u;        /* 停机就把旧结果作废，免得一直重打 */
+        return;
+    }
+
+    /* DRV_EN=0 时三路电流放大器是关断的，读数是悬空噪声，不能采进窗口，
+     * 否则会算出一个假的 0% 波动。 */
+    if (!DRV_IsEnabled()) {
+        s_foc_acc.armed = 0u;
+        s_foc_res.valid = 0u;
+        return;
+    }
+
+    float ia, ib, ic;
+    ADC_GetPhaseCurrentsSlow(&ia, &ib, &ic);
+
+    if (ia == 0.0f && ib == 0.0f && ic == 0.0f) {
+        return;                      /* 缓冲刚被换相清空（sfill=0），这一拍跳过 */
+    }
+
+    /* Clarke（等幅值） */
+    float ialpha = (2.0f * ia - ib - ic) * (1.0f / 3.0f);
+    float ibeta  = (ib - ic) * (1.0f / 1.7320508f);
+    float imag   = sqrtf(ialpha * ialpha + ibeta * ibeta);
+
+    /* Park：角度 = pos_f x 60 度电角度。
+     * pos_f 是绝对计数，不折回 0~6 的话角度会一路涨到几万度，
+     * cosf/sinf 的浮点精度会先丢光，所以先对 6 取余。 */
+    hall_est_t est;
+    Hall_GetEst(&est);
+    float p  = est.pos_f - 6.0f * floorf(est.pos_f / 6.0f);
+    float th = p * 1.0471976f;              /* 60 度 = 1.0471976 rad */
+    float c  = cosf(th);
+    float s  = sinf(th);
+    float id = ialpha * c + ibeta * s;
+    float iq = -ialpha * s + ibeta * c;
+
+    /* ---- 找边沿，维护六个换相状态的分组 ---- */
+    int32_t ccount = Hall_GetCount();
+    int32_t dcnt   = ccount - s_foc_acc.last_count;
+
+    if (dcnt != 0) {
+        if (!s_foc_acc.armed) {
+            /* 第一次见到边沿：以它为起点重新开始累积 */
+            s_foc_acc.armed  = 1u;
+            s_foc_acc.bucket = 0u;
+            s_foc_acc.edges  = 0u;
+            for (uint8_t k = 0; k < 6u; k++) {
+                s_foc_acc.n[k]        = 0u;
+                s_foc_acc.imag_sum[k] = 0.0f;
+                s_foc_acc.iq_sum[k]   = 0.0f;
+                s_foc_acc.id_sum[k]   = 0.0f;
+            }
+            s_foc_acc.est_ok = 0u;
+            s_foc_acc.total  = 0u;
+        } else {
+            /* 桶偏移和边沿个数必须分开算：
+             * 反转时一步是 -1（模 6 写成 5），但边沿个数仍然是 1。
+             * 写成同一个数的话，反转时 edges 每拍加 5，两个边沿就发一次，
+             * 结果每个桶只有几个样本、nmin=0，整轮作废。 */
+            uint8_t  adv = (uint8_t)(((dcnt % 6) + 6) % 6);
+            uint16_t ne  = (dcnt > 0) ? (uint16_t)dcnt : (uint16_t)(-dcnt);
+            if (ne > 6u) ne = 6u;
+            /* 一次跳了多个边沿（转速太高，1kHz 采不过来）时按跳的数走，
+             * 被跳过的状态会没有样本，那一轮 nmin<3 直接作废。 */
+            s_foc_acc.bucket = (uint8_t)((s_foc_acc.bucket + adv) % 6u);
+            s_foc_acc.edges  = (uint16_t)(s_foc_acc.edges + ne);
+
+            if (s_foc_acc.edges >= 6u) {
+                /* 走满一个电周期 -> 发布六个状态的均值 */
+                float mx = 0.0f, mn = 1.0e30f, sum = 0.0f;
+                uint16_t nmin = 0xFFFFu, nmax = 0u;
+                for (uint8_t k = 0; k < 6u; k++) {
+                    float fn = (float)s_foc_acc.n[k];
+                    s_foc_res.imag[k] = (fn > 0.0f) ? (s_foc_acc.imag_sum[k] / fn) : 0.0f;
+                    if (s_foc_acc.n[k] < nmin) nmin = s_foc_acc.n[k];
+                    if (s_foc_acc.n[k] > nmax) nmax = s_foc_acc.n[k];
+                    sum += s_foc_res.imag[k];
+                    if (s_foc_res.imag[k] > mx) mx = s_foc_res.imag[k];
+                    if (s_foc_res.imag[k] < mn) mn = s_foc_res.imag[k];
+                }
+                if (mn > mx) mn = mx;              /* 六个都 0 时兜底 */
+                s_foc_res.span    = mx - mn;
+                s_foc_res.rip     = (mx > 0.05f) ? ((mx - mn) / mx * 100.0f) : 0.0f;
+                s_foc_res.imag_avg = sum / 6.0f;
+                s_foc_res.nmin    = nmin;
+                s_foc_res.nmax    = nmax;
+                s_foc_res.total   = s_foc_acc.total;
+                if (s_foc_acc.total > 0u) {
+                    float ftot = (float)s_foc_acc.total;
+                    s_foc_res.iq_avg = (s_foc_acc.iq_sum[0] + s_foc_acc.iq_sum[1] +
+                                        s_foc_acc.iq_sum[2] + s_foc_acc.iq_sum[3] +
+                                        s_foc_acc.iq_sum[4] + s_foc_acc.iq_sum[5]) / ftot;
+                    s_foc_res.id_avg = (s_foc_acc.id_sum[0] + s_foc_acc.id_sum[1] +
+                                        s_foc_acc.id_sum[2] + s_foc_acc.id_sum[3] +
+                                        s_foc_acc.id_sum[4] + s_foc_acc.id_sum[5]) / ftot;
+                    s_foc_res.est_pct = (uint16_t)((uint32_t)s_foc_acc.est_ok * 100u /
+                                                   s_foc_acc.total);
+                }
+                s_foc_res.err_max_deg = est.err_max_deg;
+                /* 每组至少 3 个样本才算数，否则这一轮作废 */
+                s_foc_res.valid = (nmin >= 3u) ? 1u : 0u;
+
+                /* 复位，开始下一轮（当前这一拍属于新的第 0 个状态） */
+                for (uint8_t k = 0; k < 6u; k++) {
+                    s_foc_acc.n[k]        = 0u;
+                    s_foc_acc.imag_sum[k] = 0.0f;
+                    s_foc_acc.iq_sum[k]   = 0.0f;
+                    s_foc_acc.id_sum[k]   = 0.0f;
+                }
+                s_foc_acc.est_ok = 0u;
+                s_foc_acc.total  = 0u;
+                s_foc_acc.edges  = 0u;
+                s_foc_acc.bucket = 0u;
+            }
+        }
+        s_foc_acc.last_count = ccount;
+    }
+
+    /* ---- 累积到当前换相状态 ---- */
+    uint8_t b = s_foc_acc.bucket;
+    s_foc_acc.n[b]++;
+    s_foc_acc.imag_sum[b] += imag;
+    s_foc_acc.iq_sum[b]   += iq;
+    s_foc_acc.id_sum[b]   += id;
+    s_foc_acc.est_ok     += est.valid;
+    s_foc_acc.total++;
+}
+
 
 static void task_report(void)
 {
@@ -1031,6 +1530,43 @@ static void task_report(void)
                  (long)Hall_GetCount(), (long)s_pos_target);
     } else {
         posbuf[0] = '\0';
+    }
+
+    /* 角度估计诊断：只在位置模式打印，避免污染其它模式的日志。
+     * err_max_deg 是关键指标 —— 每个边沿处外推偏了多少，运行以来取最大。
+     * 它要是一直远小于 5 度，角度估计才撑得起 5 度的定位精度；
+     * 要是减速段能跑到十几度，就说明外推在减速时不可靠，不能进控制。 */
+    if (g_mode == MODE_POS) {
+        hall_est_t est;
+        Hall_GetEst(&est);
+        printf("[角度估计] count=%ld pos_f=%.3f valid=%u 本段已走=%.1f度 | "
+               "边沿处外推偏差 最近=%.1f度 最大=%.1f度\r\n",
+               (long)est.count, est.pos_f, est.valid, est.frac_deg,
+               est.err_deg, est.err_max_deg);
+    }
+
+        if (s_arr_latched) {
+            /* 到位瞬间的读数。pos_f≈目标属预期，只能说明到达点准；
+             * 过转量看这个间隔：到位越快，滑行越远（滑行 ≈ v²/2a）。 */
+            printf("[到位锁存] 第%lu次 count=%ld pos_f=%.3f valid=%u 本段已走=%.1f度 | "
+                   "到位平滑间隔=%luus(≈%.1frpm) 速度环读数=%.1frpm\r\n",
+                   (unsigned long)s_arr_seq, (long)s_arr_count, s_arr_pos_f,
+                   s_arr_valid, s_arr_frac, (unsigned long)s_arr_period,
+                   (s_arr_period > 0u) ? (2500000.0f / (float)s_arr_period) : 0.0f,
+                   s_arr_rpm);
+        }
+
+    if (s_foc_res.valid) {
+        printf("[FOC预研] 电周期(%u拍) |i|六状态=%.2f/%.2f/%.2f/%.2f/%.2f/%.2fA "
+               "跨度=%.2fA 波动=%.0f%% | |i|均值=%.2fA Iq均值=%.2fA Id均值=%.2fA | "
+               "每组样本=%u~%u 角度有效=%u%% err_max=%.1f度\r\n",
+               (unsigned)s_foc_res.total,
+               s_foc_res.imag[0], s_foc_res.imag[1], s_foc_res.imag[2],
+               s_foc_res.imag[3], s_foc_res.imag[4], s_foc_res.imag[5],
+               s_foc_res.span, s_foc_res.rip,
+               s_foc_res.imag_avg, s_foc_res.iq_avg, s_foc_res.id_avg,
+               (unsigned)s_foc_res.nmin, (unsigned)s_foc_res.nmax,
+               (unsigned)s_foc_res.est_pct, s_foc_res.err_max_deg);
     }
 
     /* DRV_EN=0 时 DRV8353 的三路电流放大器是关断的，SOx 高阻，
@@ -1225,6 +1761,8 @@ static void task_cmd(void)
         printf("[霍尔诊断] period_us=%lu  since_edge=%lums  valid=%u  stalled=%u\r\n",
                (unsigned long)hd.period_us, (unsigned long)hd.since_edge_ms,
                (unsigned)hd.valid, (unsigned)hd.stalled);
+        printf("[霍尔诊断] cycle_us=%lu (6 边沿累加，已攒 %u/6)  -> 转速用它，不用 period_us\r\n",
+               (unsigned long)hd.cycle_us, (unsigned)hd.cycle_fill);
         printf("[霍尔诊断] 闸门: period<150=%u  valid==0=%u  300ms无边沿=%u  -> rpm=%.1f\r\n",
                (unsigned)hd.gate_period, (unsigned)hd.gate_valid,
                (unsigned)hd.gate_stall,

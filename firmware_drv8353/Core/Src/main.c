@@ -815,13 +815,35 @@ static void task_1ms(void)
         if (k < SPEED_GAIN_MIN) k = SPEED_GAIN_MIN;
         if (k > 1.0f)            k = 1.0f;
 
-        s_spd_int += SPEED_KI * k * err;
-        if (s_spd_int < 0.0f)          s_spd_int = 0.0f;
-        if (s_spd_int > SPEED_DUTY_MAX) s_spd_int = SPEED_DUTY_MAX;
+        /* ---- 母线电压归一化（2026-12-09）----
+         * 占空比最终体现为相电压，同一个占空比在 48V 下的出力是 24V 的两倍。
+         * KP / KI / SPEED_DUTY_MAX 全是按 24V 台架整定的，直接搬到 48V：
+         *   1) 有效环路增益翻倍，相位裕度不够；
+         *   2) 0.35 的占空比上限在 48V 下对应远超 450rpm，积分在饱和区里卷死，
+         *      退饱和又要靠 -0.004/ms 的下降斜率慢慢爬，于是形成极限环。
+         *
+         * 实测 2026-12-09 12:10 的 4.2b（48V，目标 450rpm）：
+         *   rpm 在 300~649 之间来回，占空比 7% 与 17% 交替，
+         *   霍尔 6 间隔离散度 53%~71%（振荡的结果，不是霍尔本身坏了）；
+         *   同一批的 150rpm 段标准差只有 7.1 —— 因为那里 k=0.5 已经把增益压低，
+         *   而 450rpm 时 k 被钳到 1.0，增益是满的。
+         *
+         * 所以把"增益"和"上限"一起乘 24/VBUS：
+         *   24V 时 kv=1，行为与原来逐位一致；
+         *   48V 时 kv=0.5，环路增益回到 24V 的水平，上限也降到 0.175
+         *   （450rpm 实际只需要约 10%，仍有 75% 余量）。 */
+        float kv = 24.0f / ((s_smp.vbus > 6.0f) ? s_smp.vbus : 24.0f);
+        if (kv > 2.5f)  kv = 2.5f;      /* 低压时别把增益抬太猛 */
+        if (kv < 0.15f) kv = 0.15f;     /* 高压时别把增益压没 */
+        float dmax = SPEED_DUTY_MAX * kv;
 
-        float d = s_spd_int + SPEED_KP * k * err;
-        if (d < 0.0f)           d = 0.0f;
-        if (d > SPEED_DUTY_MAX) d = SPEED_DUTY_MAX;
+        s_spd_int += SPEED_KI * k * kv * err;
+        if (s_spd_int < 0.0f) s_spd_int = 0.0f;
+        if (s_spd_int > dmax) s_spd_int = dmax;
+
+        float d = s_spd_int + SPEED_KP * k * kv * err;
+        if (d < 0.0f) d = 0.0f;
+        if (d > dmax) d = dmax;
 
         /* 限速：允许每毫秒最多涨 0.002（0->30% 约 150ms），
          * 否则一起步 PI 就直接给 20%+，电流冲击很大 */

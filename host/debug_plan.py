@@ -226,6 +226,19 @@ PLAN: List[Step] = [
         safety="电机会升到 450rpm 空载。",
     ),
     Step(
+        sid="4.5", group="4 速度环",
+        title="低速平稳性扫描 150/200/250/300",
+        purpose="低速段（尤其 200rpm）到底在抖什么：是转子真的在摆，还是测速读数在抖。",
+        how="点『执行』（会依次跑 150/200/250/300 各 6 秒，中途不停机）。",
+        expect="四档 pos 反算标准差都 ≤8rpm，均值与目标差 ≤8rpm。",
+        hint="读数标准差远大于 pos 反算 -> 问题在测速（霍尔间隔不均匀 / 缺边沿补偿），"
+             "不是 PID；两者都大且主频 1~3Hz -> 积分摆动，降 SPEED_KI；"
+             "两者都大且主频 >10Hz -> 六步换相转矩脉动，只能靠电流环/FOC。",
+        auto="t_speed_lowjit",
+        spins=True,
+        safety="电机会在 150~300rpm 之间空载连续运行约 40 秒，务必架空、手离开转轴。",
+    ),
+    Step(
         sid="4.3", group="4 速度环",
         title="加载恢复（人工）",
         purpose="速度环带载能力：手加负载后转速应能拉回来。",
@@ -969,6 +982,109 @@ def t_speed_steady(m: MotorController) -> Result:
                 "判据 |误差|≤30 且 标准差≤25。" + note)
 
 
+def _pos_speed(rows: List[MotorState], span_ms: int = 500) -> List[float]:
+    """用霍尔计数反算真实平均转速，绕开固件里的测速环节。
+
+    一个 count = 一个霍尔边沿 = 1/(6*极对数) 圈 = 1/24 圈（极对数 4），
+    所以 rpm = dcount / dms * 60000 / 24 = dcount * 2500 / dms。
+
+    窗口取 ~500ms：200rpm 时是 10 个 count，量化步长 5rpm；
+    再短就会被 count 的整数化淹没（50ms 窗口一个 count 就是 50rpm）。
+    这个分辨率只够看 1~3Hz 的低频摆动，更快的抖动它看不见 —— 但那本来
+    也不是"抖"，是六步换相的转矩脉动。
+    """
+    out: List[float] = []
+    j = 0
+    for i in range(len(rows)):
+        while j < i and (rows[i].ms - rows[j].ms) > span_ms:
+            j += 1
+        dms = rows[i].ms - rows[j].ms
+        if dms >= span_ms * 0.6:
+            out.append((rows[i].pos - rows[j].pos) * 2500.0 / dms)
+    return out
+
+
+def _dom_freq(xs: List[float], dt_ms: float) -> float:
+    """用均值穿越次数估主频，只看低频摆动。"""
+    if len(xs) < 8:
+        return 0.0
+    mean = sum(xs) / len(xs)
+    cross = 0
+    for a, b in zip(xs, xs[1:]):
+        if (a - mean) * (b - mean) < 0:
+            cross += 1
+    dur = len(xs) * dt_ms / 1000.0
+    return cross / (2.0 * dur) if dur > 0 else 0.0
+
+
+def t_speed_lowjit(m: MotorController) -> Result:
+    """低速平稳性扫描：150 / 200 / 250 / 300 rpm，各 6 秒。"""
+    targets = (150, 200, 250, 300)
+    lines: List[str] = []
+    notes: List[str] = []
+    all_pre: List[str] = []
+    bad: List[str] = []
+    worst_ratio = 0.0
+
+    for tgt in targets:
+        m.set_speed(tgt)
+        pre: List[MotorState] = []
+        pre_lines = _startup_wait(m, 3.0, frames=pre)
+        states, others = m.collect(6.0)
+        all_pre += pre_lines + others
+
+        d = _dump_frames(f"4.5_{tgt}", states)
+        if d:
+            notes.append(f"{tgt}rpm 原始帧：{d}")
+
+        if _has_stop_event(others):
+            bad.append(f"{tgt}rpm 期间保护停机（$E,9）")
+            continue
+        running = [s for s in states if s.mode != 0]
+        if len(running) < 20:
+            bad.append(f"{tgt}rpm 只采到 {len(running)} 个运行帧（电机没转？）")
+            continue
+
+        meas = [s.rpm for s in running]
+        m_mean, m_std, m_lo, m_hi = _stats(meas)
+        ps = _pos_speed(running)
+        if len(ps) < 5:
+            bad.append(f"{tgt}rpm 的 pos 帧数不足，无法反算真实转速")
+            continue
+        p_mean, p_std, p_lo, p_hi = _stats(ps)
+        dt = (running[-1].ms - running[0].ms) / max(1, len(running) - 1)
+        f0 = _dom_freq(meas, dt)
+        ratio = m_std / p_std if p_std > 0.3 else 0.0
+        worst_ratio = max(worst_ratio, ratio)
+
+        lines.append(
+            f"{tgt}rpm：读数 {m_mean:.0f}±{m_std:.1f}（{m_lo:.0f}~{m_hi:.0f}）  "
+            f"pos 反算 {p_mean:.0f}±{p_std:.1f}（{p_lo:.0f}~{p_hi:.0f}）  "
+            f"主频≈{f0:.1f}Hz"
+        )
+        if abs(p_mean - tgt) > 8.0:
+            bad.append(f"{tgt}rpm 真实平均 {p_mean:.0f}，偏离目标 {p_mean - tgt:+.0f}")
+        if p_std > 8.0:
+            bad.append(f"{tgt}rpm 真实转速标准差 {p_std:.1f} > 8（真的在抖，不是读数问题）")
+
+    m.stop()
+    note = ("\n" + "\n".join(lines)) if lines else ""
+    if notes:
+        note += "\n" + "\n".join(notes)
+    note += _fw_note(all_pre)
+    note += _diag_note(all_pre)
+
+    if bad:
+        return False, "低速不稳：" + "；".join(bad) + note
+    tail = ""
+    if worst_ratio > 2.5:
+        tail = (f"（注意：读数标准差是 pos 反算的 {worst_ratio:.1f} 倍，"
+                "说明抖动主要来自测速环节而不是转子）")
+    return True, ("四档低速均为真实平稳，pos 反算标准差 ≤8rpm。"
+                  "主频 >0 且幅度大时看是不是 1~3Hz 的积分摆动。" + tail + note)
+
+
+
 def t_speed_track(m: MotorController) -> Result:
     m.set_speed(150)
     pre1_frames: List[MotorState] = []
@@ -1294,6 +1410,7 @@ AUTO_TESTS: Dict[str, Callable[[MotorController], Result]] = {
     "t_current_shape": t_current_shape,
     "t_bus_consistency": t_bus_consistency,
     "t_speed_steady": t_speed_steady,
+    "t_speed_lowjit": t_speed_lowjit,
     "t_speed_track": t_speed_track,
     "t_speed_reverse": t_speed_reverse,
     "t_torque_zero": t_torque_zero,

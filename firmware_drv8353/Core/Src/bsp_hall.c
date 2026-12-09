@@ -276,7 +276,7 @@ float Hall_GetElecFreqHz(void)
 
 float Hall_GetSpeedRpm(uint8_t pole_pairs)
 {
-    uint32_t cyc, since, ref, last;
+    uint32_t cyc, since, ref;
     uint8_t  i;
     float    rpm;
 
@@ -305,7 +305,10 @@ float Hall_GetSpeedRpm(uint8_t pole_pairs)
         uint32_t p = s_hall.period_us;
         if (p < 150u) return 0.0f;
         since = TIME_Micros() - s_hall.last_us;
-        if (since > p + (p >> 2)) p = since;
+        /* 门槛从 1.25x 抬到 2.0x：这台电机 6 个间隔的比例实测达 1.51
+         * （450rpm: 4500/6800/4950/5000/6600/5250 us），用 1.25x 会在每个
+         * 长间隔里误判成"缺边沿"，把读数往下压 20%。 */
+        if (since > (p << 1)) p = since;
         return 60000000.0f / ((float)p * 6.0f * (float)pole_pairs);
     }
 
@@ -337,14 +340,32 @@ float Hall_GetSpeedRpm(uint8_t pole_pairs)
      * since 不可能超过当前这段间隔本身，所以正常不均匀的间隔不会再触发；
      * 真丢边沿或停转时 since 会一直增长，行为和原来一样。 */
     __disable_irq();
-    last = s_dt_last;
-    ref  = s_dt_last;
+    ref = s_dt_last;
     for (i = 0u; i < HALL_CYCLE_N; i++) {
         if (s_dt[i] > ref) ref = s_dt[i];
     }
     __enable_irq();
 
-    if (since > ref + (ref >> 2)) {
+    /* ---- 门槛必须按"真的少一个边沿"来定，不能按"间隔不均匀"来定 ----
+     *
+     * 原来是 since > ref * 1.25。这个 1.25 来自"霍尔贴装误差 ±1~2 度电气角
+     * -> 间隔 60±4 度"的估算，但实测这台电机根本不是这个量级：
+     *
+     *   450rpm 稳态 dt = 4500/6800/4950/5000/6600/5250 us   max/min = 1.51
+     *   200rpm 等比放大 = 10125/15300/11138/11250/14850/11813
+     *
+     * 也就是说每转过一个电周期，比平均值长 20%~35% 的间隔是常态。
+     * 用 1.25x 判定，长间隔里 since 必然越过门槛，cyc 被凭空加大，
+     * 转速读数被周期性压低 15%~20%，然后恢复 —— 在 20~50Hz 遥测上看起来
+     * 就是"抖"，但在固件看来周期是连续的。
+     *
+     * 2026-12-09 12:40 的 4.2b 就是这个证据：
+     *   rpm 451.8 -> 393.5 -> 387.4 -> 453.1
+     *   而同一批 pos 增量全程 +9/50ms（= 450.0rpm），转子一点没掉速。
+     *
+     * 改成 2.0x：只有真的整整少了一个边沿（since 约等于两个间隔）才接管。
+     * 停转时 since 会一直增长，仍然会触发，行为不变；正常不对称不再误判。 */
+    if (since > (ref << 1)) {
         cyc += (since - ref);
     }
 
@@ -354,32 +375,22 @@ float Hall_GetSpeedRpm(uint8_t pole_pairs)
     /* 一个电周期 = 1/极对数 圈 -> rpm = 60e6 / (cyc_us x 极对数) */
     rpm = 60000000.0f / ((float)cyc * (float)pole_pairs);
 
-    /* ---- 停转/减速时读数必须跟着 since 往下掉 ----
+    /* ---- 删掉的"基于 since 的转速上界"（2026-12-09）----
      *
-     * 上面的补偿拿"窗口里最长的那个间隔"当基准，稳态下不会误触发（这是
-     * 2026-12-07 修 4.1 读数偏低时改的），但它有个死角：一旦窗口里还留着
-     * 一个跨过卡顿的长间隔，ref 就被抬到几百毫秒，门槛 ref*1.25 超过
-     * Hall_IsStalled(300) 的 300ms —— 补偿永远等不到触发，读数冻结整整
-     * 300ms 然后直接跳 0。
+     * 原来这里还有一段：
+     *     if (last > 0 && since > last*1.25) {
+     *         bound = 60e6/(since*6*P);
+     *         if (bound < rpm) rpm = bound;
+     *     }
+     * 它的物理依据是"if 转子已经 since 没出边沿，速度不可能超过 60e6/(since*6P)"，
+     * 这个不等式只在**六个间隔相等**时成立。本电机不相等（max/min=1.51），
+     * 于是每个长间隔里 bound 都算出一个偏低的假上界，硬把读数压下去：
+     *   450rpm、since=6800us -> bound = 60e6/(6800*24) = 368rpm
+     * 而当时真实转速 450。读数从 451 掉到 387，却和 pos 增量完全矛盾。
      *
-     * 2026-12-08 18:52 的 6.1 原始帧就是这个现场：pos=22 冻结 350ms，
-     * rpm 读数一动不动停在 29.1 连续 6 帧。位置环在 aperr=2 时 vcmd 正好
-     * 落在 20rpm 下限上，verr = 20 - 29.1 < 0，占空比被积分项抽到 0，转子
-     * 被刹停；读数跳 0 后 verr 转正，转子从静止起步连走 2 个 count，
-     * 带着 17~50rpm 撞上目标边沿 —— 这就是肉眼看到的"稍微过转一点点"。
-     *
-     * 物理上更紧的上界：转子已经 since 没出过边沿，它的速度就不可能超过
-     * "每个边沿 since"。稳态下 since 不会超过当前这段间隔，而相邻间隔比
-     * 最大约 1.14（霍尔贴装误差 ±1~2 度电气角 -> 间隔 60±4 度），
-     * 所以 since > last*1.25 这个门槛在稳态下永远不成立，读数一个数都不变；
-     * 只有真的慢下来才接管，而且它是上界，不会把速度读得比实际更低。
-     *
-     * 和上面 s_dt_fill < HALL_CYCLE_N 那个分支是同一个思路
-     * （if (since > p + (p>>2)) p = since;），这里只是让 6 边沿分支对齐。 */
-    if (last > 0u && since > last + (last >> 2)) {
-        float bound = 60000000.0f / ((float)since * 6.0f * (float)pole_pairs);
-        if (bound < rpm) rpm = bound;
-    }
+     * 结论：这个上界对间隔不均匀的霍尔安装不成立，删掉。
+     * 停转/真丢边沿由上面 2.0x 的 cyc 补偿负责，那条是不会误伤的。 */
+
     return rpm;
 }
 

@@ -113,7 +113,7 @@
  * 原来 0.00003（k/kv 折算后 1e-5）对应 Ti≈17ms，比 θ 还小一半，
  * 这就是低速抖动的主要来源 —— 不是"增益不够"，是积分太快。
  * 稳态占空比现在由前馈承担，积分只做慢修正，放慢不影响精度。 */
-#define SPEED_KI                0.000004f
+#define SPEED_KI                0.000006f
 #define SPEED_REF_RAMP_RPM_PER_MS 1.0f   /* 目标转速斜坡：每毫秒最多变这么多 rpm */
 /* 速度环占空比硬上限 0.68。
  * 不是拍脑袋：DRV_SAMPLE_BACK=2500 决定了采样点在 t=35.1us，而上桥在
@@ -133,6 +133,19 @@
  * 换算到 48V 是 3530，正好对上 2026-12-09 实测的 451rpm @ 0.13。
  * 前馈用它，PI 只修残差。 */
 #define SPEED_RPM_PER_DUTY_24V  1765.0f
+/* 稳态占空比的固定偏置（死区 + 摩擦 + 线损）。
+ *
+ * 只用 d_ff = rpm/G 这种过零点的直线，低速会差一截：
+ *   150rpm 实测稳态占空比 0.047，线性模型给 0.0425 -> 差 0.0045
+ *   450rpm 实测 0.128，线性模型给 0.1275        -> 差 0.0005
+ * 两点拟合 duty = rpm/3704 + 0.0065，两点都对得上。
+ * 这个偏置的物理来源是固定的：死区 500ns/50us = 0.01 的占空比损失、
+ * 静摩擦、以及低速时电流断续导致的额外压降。它跟母线电压无关
+ * （死区损失按占空比算），所以不乘 kv。
+ *
+ * 有了它，积分就不必从零攒 0.005 的占空比 —— 原来那一段积分
+ * 在 Ki 很小的时候要 1 秒以上，正是低速"一抽一抽"的能量来源。 */
+#define SPEED_DUTY_OFS          0.0065f
 #define SPEED_GAIN_REF_RPM      300.0f
 #define SPEED_GAIN_MIN          0.3f
 #define SPEED_REV_RPM           60.0f   /* 低于这个转速才允许换向 */
@@ -928,7 +941,7 @@ static void task_1ms(void)
          * 范围 113~194。450rpm 时窗口只有 33ms，所以那个段看不出问题。
          *
          * 结论：前馈用指令（无滞后），过冲交给降低 KP 去解决。 */
-        float d_ff = fabsf(s_spd_ref) / rpm_per_duty;
+        float d_ff = fabsf(s_spd_ref) / rpm_per_duty + SPEED_DUTY_OFS;
 
         /* ---- 上限随目标走 ----
          * 原来是固定值：上一版把它乘了 kv，48V 下变成 0.175，
@@ -938,6 +951,9 @@ static void task_1ms(void)
         float dmax = d_ff * 1.8f + 0.04f;
         if (dmax > SPEED_DUTY_MAX) dmax = SPEED_DUTY_MAX;
         if (dmax < 0.06f)          dmax = 0.06f;
+        /* 上限必须 >= 前馈：高速时 d_ff 会逼近 SPEED_DUTY_MAX，
+         * 若 dmax 被压到 d_ff 以下，稳态也永远进不了线性区。 */
+        if (dmax < d_ff) dmax = d_ff;
 
         /* ---- 转速未就绪时禁止积分 ----
          * 起转后的头 6 个边沿（150rpm 约 100ms）里，Hall_GetSpeedRpm 走的是
@@ -946,22 +962,66 @@ static void task_1ms(void)
          * 2026-12-09 12:25 实测 0->150：反馈一直是 0，占空比被顶到 0.063，
          * 转速冲到 250（+67%），然后一路刹到 126，再爬回 150。
          * 这段时间只给前馈，积分清零，等 6 边沿窗口攒满再开始调。 */
-        if (Hall_SpeedReady()) {
-            s_spd_int += SPEED_KI * k * kv * err;
-            if (s_spd_int < -0.20f) s_spd_int = -0.20f;  /* 允许负积分：超调时能快速退 */
-            if (s_spd_int >  0.20f) s_spd_int =  0.20f;
-        } else {
+        /* ==== 抗积分饱和：先积分，再按"实际施加的输出"回写积分 ====
+         *
+         * 旧写法把积分单独钳在 +-0.20，与输出上限 dmax 无关：
+         *   150rpm  dmax = 0.117   积分能爬到 0.20（高 71%）
+         *   200rpm  dmax = 0.149   积分能爬到 0.20（高 34%）
+         * 一旦输出顶到 dmax，环路就断了，积分却照长不误；退饱和只能靠
+         *   Ki*k*kv*err = 6e-6 x 0.667 x 0.5 x 20 = 4e-5 /ms
+         * 从 0.20 退回 0.117 要 2 秒以上 —— 这就是"一两秒抽一下"的成因，
+         * 转速越低 dmax 越小、越明显，正好对上"200 这一段最差"。
+         *
+         * 现在改成标准做法：每一拍算完输出后，若被限幅，就把积分
+         * 重新写成"刚好能产生这个输出"的值（integral tracking）。
+         * 未限幅时 d == d_unsat，积分保持纯积分，行为与原来一致；
+         * 限幅时积分跟着输出走，退出限幅立刻恢复线性，不需要等待。 */
+        float p_term = SPEED_KP * k * kv * err;
+        uint8_t ready = Hall_SpeedReady();
+        float dint = ready ? (SPEED_KI * k * kv * err) : 0.0f;
+
+        if (!ready) {
+            /* 起转头 6 个边沿内转速读数不可信，只给前馈 */
             s_spd_int = 0.0f;
+        } else {
+            s_spd_int += dint;
         }
 
-        float d = d_ff + s_spd_int + SPEED_KP * k * kv * err;
+        float d_unsat = d_ff + s_spd_int + p_term;
+        float d = d_unsat;
         if (d < 0.0f) d = 0.0f;
         if (d > dmax) d = dmax;
+        uint8_t sat_abs = (d != d_unsat);      /* 被上下限硬卡住：真饱和 */
 
         /* 限速：允许每毫秒最多涨 0.002（0->30% 约 150ms），
          * 否则一起步 PI 就直接给 20%+，电流冲击很大 */
-        if (d > s_duty + 0.002f) d = s_duty + 0.002f;
-        if (d < s_duty - 0.004f) d = s_duty - 0.004f;
+        float d_rate = d;
+        if (d_rate > s_duty + 0.002f) d_rate = s_duty + 0.002f;
+        if (d_rate < s_duty - 0.004f) d_rate = s_duty - 0.004f;
+        if (d_rate < 0.0f) d_rate = 0.0f;
+        uint8_t sat_rate = (d_rate != d);      /* 只是被速率限制：不算饱和 */
+        d = d_rate;
+
+        if (ready) {
+            if (sat_abs) {
+                /* 真饱和：积分回写，等于"已经被执行到哪儿就从哪儿继续"，
+                 * 下一拍退出限幅立即恢复线性，不用等 2 秒。 */
+                s_spd_int = d - d_ff - p_term;
+            } else if (sat_rate) {
+                /* 只是速率被限：撤销本拍积分即可，绝不能回写。
+                 *
+                 * 回写在这里是错的：150->450 时 d_ff 一步跳 +0.085，而输出
+                 * 只能按 0.002/ms 爬，40ms 内 d 远小于 d_ff，回写会把积分
+                 * 压成 -0.05（下限）。等输出爬到 d_ff 时，积分还欠着 -0.05，
+                 * 反而把占空比拉低 —— 冲上去又掉下来。
+                 * 撤销本拍增量则保持上一段的稳态积分不动，交接自然。 */
+                s_spd_int -= dint;
+            }
+        }
+
+        /* 数值兜底，防止浮点漂移把积分带到荒谬的量级 */
+        if (s_spd_int < -0.05f) s_spd_int = -0.05f;
+        if (s_spd_int > 0.35f)  s_spd_int = 0.35f;
 
         s_duty_target = d;
         s_duty        = d;          /* 速度环直接输出，不再走缓升 */

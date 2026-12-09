@@ -135,6 +135,13 @@ void  ADC_GetPhaseCurrentsSlow(float *ia, float *ib, float *ic);
  * 这个量与力矩成正比，才是抓持力估计要用的。 */
 #define ADC_IPH_AVG_FORCE_N   256u
 void  ADC_GetPhaseCurrentsForce(float *ia, float *ib, float *ic);
+
+/* 母线电流零点手动微调，单位 A（正数 = 从读数里减掉这么多）。
+ * 上电标定只能扣掉"桥臂没通电时"的零点；实际运行时 INA180 的偏置会随温度/
+ * 共模漂几十毫安，实测偏了 0.13~0.15A（固件报 0.19A，电流表 0.06A）。
+ * 用 O <mA> 命令对着电流表调一次，误差就归零。 */
+void  ADC_SetBusTrim(float amps);
+float ADC_GetBusTrim(void);
 uint16_t ADC_GetForceFill(void);
 
 /* 最近一次扣掉的共模分量 (a+b+c)/3，单位 A。诊断用：正常在 0 附近，

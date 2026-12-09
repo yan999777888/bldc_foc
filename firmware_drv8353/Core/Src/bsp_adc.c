@@ -82,6 +82,7 @@ static void force_avg_push(const float cur[3]);   /* 定义在后，20kHz 路径要用 */
 
 /* 力估计块平均（256 点）。块满才更新 s_if_out，读者永远拿到"最近一个完整块"，
  * 不会读到半新半旧的值，也不需要大缓冲。 */
+static float    s_bus_trim_a;      /* 母线零点微调，A，正数=减掉 */
 static float    s_if_acc[3];
 static float    s_if_out[3];
 static uint16_t s_if_n;
@@ -570,6 +571,16 @@ static void force_avg_push(const float cur[3])
     s_if_n = 0u;
 }
 
+void ADC_SetBusTrim(float amps)
+{
+    s_bus_trim_a = amps;
+}
+
+float ADC_GetBusTrim(void)
+{
+    return s_bus_trim_a;
+}
+
 void ADC_GetPhaseCurrentsForce(float *ia, float *ib, float *ic)
 {
     *ia = s_if_out[0];
@@ -668,7 +679,10 @@ void ADC_GetSample(drv_sample_t *out)
 
     float vbus_i = raw_to_v(out->raw[ADC_IDX_CBUS]) - s_off_bus;
     if (vbus_i < 0.0f) vbus_i = 0.0f;          /* 单向放大器，负值只可能是噪声 */
-    out->ibus = vbus_i / (R_SHUNT_OHM * GAIN_BUS);
+    out->ibus = vbus_i / (R_SHUNT_OHM * GAIN_BUS) - s_bus_trim_a;
+    if (out->ibus < 0.0f) {
+        out->ibus = 0.0f;
+    }
 
     out->vbus = raw_to_v(out->raw[ADC_IDX_VBUS]) * VBUS_DIV_RATIO * VBUS_CAL;
 

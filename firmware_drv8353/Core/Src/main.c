@@ -2111,6 +2111,15 @@ static void task_cmd(void)
         break;
     }
 
+    case CMD_BUS_TRIM:
+        /* O <mA>：对着外部电流表把母线零点调平。
+         * 正数 = 从读数里减掉这么多 mA。
+         * 例：电流表 60mA 而固件报 190mA -> 发 O130。 */
+        ADC_SetBusTrim((float)c.arg / 1000.0f);
+        printf("[母线零点] 扣掉 %ld mA，之后读数 = 原始读数 - %.3f A\r\n",
+               (long)c.arg, (double)ADC_GetBusTrim());
+        break;
+
     case CMD_SAMPLE_PT: {
         /* K <counts>：0 = 固定 35.1us（默认）；n = 动态，高边关断后 n 个计数
          * 1 计数 = 5.95ns，250 计数 = 1.5us。 */

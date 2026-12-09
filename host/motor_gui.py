@@ -423,10 +423,9 @@ class MotorGUI(tk.Tk):
             self.t0 = ms
         self.hist_t.append((ms - self.t0) / 1000.0)
         self.hist_rpm.append(rpm)
-        # 有 16 字段（新固件）就画力电流，否则退回相电流峰值。
-        # 两者差很多是正常的：相电流峰值取的是"某一瞬间"的值，力电流是
-        # 12.8ms 平均；空载 300rpm 时前者约 0.1A、后者约 0.9A。
-        self.hist_i.append(iforce if self._force_ok else max(abs(ia), abs(ib), abs(ic)))
+        # 曲线画母线电流 —— 和外部电流表量的是同一个量，可以直接对照。
+        # （相电流峰值 / 力电流仍显示在右侧状态栏，它们不是"总电流"。）
+        self.hist_i.append(ibus)
 
         if self.csv_writer:
             try:
@@ -485,8 +484,7 @@ class MotorGUI(tk.Tk):
         c.create_text(12, 12, anchor="w", fill="#4da3ff",
                       text=f"转速 范围 ±{rpm_max:.0f} rpm", font=("Consolas", 9))
         c.create_text(12, 28, anchor="w", fill="#ff9f43",
-                      text=f"{'力电流' if self._force_ok else '相电流峰值'} 0~{i_max:.1f} A",
-                      font=("Consolas", 9))
+                      text=f"母线电流 0~{i_max:.1f} A", font=("Consolas", 9))
         c.create_text(w - 12, 12, anchor="e", fill="#666",
                       text="最近 60 s", font=("Consolas", 9))
 

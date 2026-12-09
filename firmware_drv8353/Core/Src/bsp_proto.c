@@ -50,6 +50,7 @@ proto_cmd_t PROTO_Poll(void)
     case 'H': case 'h': c.id = CMD_HALL_DIAG; c.arg = 0; break;
     case 'N': case 'n': c.id = CMD_NOISE;     c.arg = 0; break;
     case 'K': case 'k': c.id = CMD_SAMPLE_PT; c.arg = v; break;
+    case 'O': case 'o': c.id = CMD_BUS_TRIM; c.arg = v; break;
     case '?':           c.id = CMD_QUERY;  c.arg = 0; break;
     default:            c.id = CMD_BAD;    c.arg = 0; break;
     }
